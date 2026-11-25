@@ -44,7 +44,7 @@ For a deeper breakdown of the calibration math, temporal background models, Vite
 
 ## Implemented Assays
 
-All five assay pipelines below were developed from the specifications archived in [`assays/*/spec.md`](prompts/README.md) and ship as self-contained scripts with both a `tkinter` GUI (launched when run with no arguments) and a headless CLI.
+All six assay pipelines below were developed from the specifications archived in [`assays/*/spec.md`](prompts/README.md) and ship as self-contained scripts with both a `tkinter` GUI (launched when run with no arguments) and a headless CLI.
 
 ![Spec2Track Assay Gallery](docs/images/assay_gallery.png)
 
@@ -55,6 +55,7 @@ All five assay pipelines below were developed from the specifications archived i
 | **3. Head-Fixed Pupil** | Close-up side macro IR camera (left/right eye, varying angle & contrast) | Dual-band iris/cornea ROI; radial-gradient + glint-excluded RANSAC ellipse fit; non-interpolated blink masking | `pupil_diam_px`, ellipse axes/center, `tracking_state` (`visible`/`blink`), brightness-derived `visible_light` | [`assays/pupil/`](assays/pupil/README.md) · [`spec.md`](assays/pupil/spec.md) |
 | **4. Pole Descent Visual Cliff** | `32×32 in` (`81.28×81.28 cm`) checkerboard box + vertical pole & cone; tilted overhead RGB | Automatic checkerboard corner detection (`CB_RMSE < 0.5 px`); 3D pose & shallow-quadrant ID; overhead light-glare rejection | `(x, y, z)` in cm, `angle_to_shallow_deg`, `region` (`pole`/`cone`/`surface`), `quadrant` (`shallow`/`deep`) | [`assays/pole_descent/`](assays/pole_descent/README.md) · [`spec.md`](assays/pole_descent/spec.md) |
 | **5. Looming Escape** | `60×20 cm` Perspex arena with left threat zone & right red shelter; off-axis overhead red-light RGB | Perspective floor calibration; auto shelter dome & mirror-monitor detection; heading vector & velocity | `(x, y)` in cm, `speed_cm_s`, `heading_deg`, `distance_to_shelter_cm`, `stimulus` (`ON`/`OFF`) | [`assays/looming/`](assays/looming/README.md) · [`spec.md`](assays/looming/spec.md) |
+| **6. Mouse-Cricket Predation** | `45×38 cm` arena with varied crops & reflective Perspex walls; overhead off-axis camera | Auto 3D pinhole + scale-invariant detection (`p95` bg); 4-cue circular heading + nose; jump-tolerant cricket Viterbi with mouse-head occlusion | Mouse torso/nose & cricket `(x, y)` in cm, speeds, `mouse_cricket_dist_cm`, `nose_cricket_dist_cm`, `heading_rel_cricket_deg`, `cricket_tracking_state` | [`assays/predation/`](assays/predation/README.md) · [`spec.md`](assays/predation/spec.md) |
 
 > **Video utility:** [`utils/convert_avi_to_mp4.py`](utils/convert_avi_to_mp4.py) provides batch `.avi` → compact H.264 `.mp4` conversion with post-encode frame-count and pixel-fidelity verification (see [`utils/README.md`](utils/README.md)).
 
@@ -142,7 +143,8 @@ Spec2Track/
 │   ├── open_field/                       # Chunk concatenator, tracker, spec, README
 │   ├── pupil/                            # Head-fixed IR pupil tracker, spec, README
 │   ├── pole_descent/                     # 3D pole-descent visual cliff tracker, spec, README
-│   └── looming/                          # Looming-evoked escape tracker, spec, README
+│   ├── looming/                          # Looming-evoked escape tracker, spec, README
+│   └── predation/                        # Mouse-cricket predation tracker, spec, README
 ├── utils/
 │   ├── README.md
 │   └── convert_avi_to_mp4.py             # Verified batch AVI -> H.264 MP4 converter
@@ -158,7 +160,7 @@ Spec2Track/
 
 This repository accompanies an upcoming methods manuscript evaluating **Spec2Track** across multi-animal validation benchmarks, prompt-ablation trials (short vs. structured specifications and feedback turns), and independent-operator CPU reproducibility. Planned additions include:
 
-- Cross-species assay pipelines (mouse/dunnart predation, larval & adult zebrafish optokinetic response).
+- Cross-species assay pipelines (dunnart predation, larval & adult zebrafish optokinetic response).
 - Sealed benchmark scoring, human inter-rater annotations, and DeepLabCut / SuperAnimal / classical-baseline comparison notebooks.
 
 *Citation details will be added here upon preprint/publication release.*

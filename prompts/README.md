@@ -31,3 +31,4 @@ Notice how the specifications evolved from concise early descriptions to the ful
 | **Head-Fixed Pupil** | Structured scaffold | Both eyes, blink = `NaN` (no interpolation), corneal glint exclusion, brightness-derived stimulus trace | [`assays/pupil/spec.md`](../assays/pupil/spec.md) |
 | **Pole Descent Visual Cliff** | Structured scaffold + GUI | Imperial-to-metric 3D box/pole/cone geometry, checkerboard pose, depth-coded schematic, GUI + CLI | [`assays/pole_descent/spec.md`](../assays/pole_descent/spec.md) |
 | **Looming Escape** | Structured scaffold + GUI | 60 × 20 cm Perspex arena, mirror-reflected stimulus sync, heading vector, novel object & shelter adaptation | [`assays/looming/spec.md`](../assays/looming/spec.md) |
+| **Mouse-Cricket Predation** | Structured scaffold + GUI | 45 × 38 cm arena, multi-target (mouse torso/head + cricket), varied crops & wall reflections, head-assigned mouse occlusion | [`assays/predation/spec.md`](../assays/predation/spec.md) |

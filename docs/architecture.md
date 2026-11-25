@@ -46,22 +46,22 @@ Once frozen, the script is a single self-contained `.py` file (plus any static c
 Although each assay script is tailored to its experimental setup, Spec2Track consistently converges on five modular engineering patterns:
 
 ### 1. 3D Pinhole + Radial Distortion Calibration
-Wide-angle lenses and off-axis overhead cameras warp straight arena walls and introduce **parallax** between the floor (`Z = 0 cm`) and an animal's torso center (`Z ≈ 1.5 cm`). Scripts in `h_box/`, `open_field/`, `pole_descent/`, and `looming/` fit camera intrinsics, extrinsics, and radial distortion (`k1`, `k2`) via `scipy.optimize.least_squares`—using sub-pixel Sobel edge peaks (`open_field`, `looming`), known 3D structural correspondences (`h_box`), or automatic checkerboard corner detection (`pole_descent`) with robust `soft_l1` loss to reject specular glare.
+Wide-angle lenses and off-axis overhead cameras warp straight arena walls and introduce **parallax** between the floor (`Z = 0 cm`) and an animal's torso center (`Z ≈ 1.5 cm`). Scripts in `h_box/`, `open_field/`, `pole_descent/`, `looming/`, and `predation/` fit camera intrinsics, extrinsics, and radial distortion (`k1`, `k2`) via `scipy.optimize.least_squares`—using sub-pixel Sobel/blackhat seam peaks (`open_field`, `looming`, `predation`), known 3D structural correspondences (`h_box`), or automatic checkerboard corner detection (`pole_descent`) with robust `soft_l1` loss to reject specular glare.
 
 ### 2. Epoch-Aware Temporal Background Modeling
-Long behavioral sessions exhibit slow illumination drift and abrupt stimulus switches (e.g., 20-minute Dark/Light blocks). Rather than maintaining a single global background image, scripts build separated dark/light percentile backgrounds (`p85`/`p90`) across temporal keyframes and normalize per-frame floor brightness via lookup-table gain scaling.
+Long behavioral sessions exhibit slow illumination drift and abrupt stimulus switches (e.g., 20-minute Dark/Light blocks). Rather than maintaining a single global background image, scripts build separated dark/light percentile backgrounds (`p85`/`p90`/`p95`) across temporal keyframes and normalize per-frame floor brightness via lookup-table gain scaling.
 
 ### 3. Distractor & Reflection Masking
-Glossy acrylic walls mirror the mouse, corneal IR LEDs create bright glints inside the pupil, and overhead room lights reflect off glass floors. Using the calibrated 3D geometry, scripts mask out pixels outside the true floor volume, inpaint or exclude saturated corneal glints before ellipse fitting (`pupil`), and isolate static specular highlights (`pole_descent`).
+Glossy acrylic walls mirror the mouse and prey (`looming`, `predation`), corneal IR LEDs create bright glints inside the pupil, and overhead room lights reflect off glass floors. Using the calibrated 3D geometry, scripts mask out pixels outside the true floor volume, inpaint or exclude saturated corneal glints before ellipse fitting (`pupil`), and isolate static specular highlights (`pole_descent`).
 
 ### 4. Viterbi Dynamic-Programming Trajectory Solver
-Frame-by-frame argmax detection fails when an animal briefly hides behind a 35 cm wall overhang or enters a translucent shelter. A forward-backward Viterbi solver enforces physical continuity—penalizing impossible wall crossings or large per-second displacements (scaled by real `FrameTimestamps.csv` intervals when camera stutters occur)—and cleanly labels inferred intervals as `occluded` rather than silently fabricating high-confidence observations.
+Frame-by-frame argmax detection fails when an animal briefly hides behind a 35 cm wall overhang, enters a translucent shelter, or occludes smaller prey. A forward-backward Viterbi solver enforces physical continuity—penalizing impossible wall crossings or large per-second displacements (scaled by real `FrameTimestamps.csv` intervals when camera stutters occur), resolving 360° heading with a circular Viterbi solver (`looming`, `predation`), or allowing jump-tolerant prey association (`predation`)—and cleanly labels inferred intervals rather than silently fabricating high-confidence observations.
 
 ### 5. Explicit State Semantics (`visible` vs. `occluded` vs. `blink` vs. `not_present`)
-Spec2Track distinguishes four distinct tracking states in every CSV:
+Spec2Track distinguishes explicit tracking states in every CSV:
 - **`visible`**: Target directly observed and localized.
-- **`occluded`**: Target physically present in the arena but hidden (e.g., behind a tall wall); position smoothly inferred from arena topology and flanking frames when specified.
-- **`blink` / `absent` / `not_present`**: Target absent or unmeasurable (e.g., eyelid closed in `pupil`, or mouse not yet placed in `h_box` / `pole_descent`); coordinates are explicitly recorded as `NaN` rather than interpolated.
+- **`occluded`** (or **`occluded_by_mouse`** / **`interpolated`** in `predation`): Target physically present in the arena but hidden (e.g., behind a tall wall or under the predator); position is inferred from arena topology, assigned to the predator's head (`occluded_by_mouse`), or linearly `interpolated` across non-occluded jumps.
+- **`blink` / `absent` / `not_present`**: Target absent or unmeasurable (e.g., eyelid closed in `pupil`, or animal not yet introduced); coordinates are explicitly recorded as `NaN` rather than interpolated.
 
 ---
 
