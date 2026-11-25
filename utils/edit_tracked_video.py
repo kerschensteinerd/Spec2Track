@@ -340,9 +340,24 @@ class BehaviorAdapter:
     def world_to_video_px(self, wx: float, wy: float, vf: int, feature: FeatureSpec) -> Optional[Tuple[float, float]]:
         raise NotImplementedError
 
+    def _is_feature_hidden(self, row: pd.Series, feature: FeatureSpec) -> bool:
+        if "tracking_state" in row.index and pd.notna(row["tracking_state"]):
+            gst = str(row["tracking_state"])
+            if gst in ("not_present", "absent", "blink"):
+                return True
+        if feature.state_col and feature.state_col in row.index and pd.notna(row[feature.state_col]):
+            fst = str(row[feature.state_col])
+            if fst in ("not_present", "absent", "blink", "cricket_not_present"):
+                return True
+            if feature.key == "tail" and fst == "occluded":
+                return True
+        return False
+
     def get_feature_overlay(self, df: pd.DataFrame, sf: int, vf: int, feature: FeatureSpec) -> Dict[str, Any]:
         """Return screen-space overlay geometry for ``feature`` at source frame ``sf``."""
         row = df.iloc[sf]
+        if self._is_feature_hidden(row, feature):
+            return {"kind": feature.kind, "pts": []}
         if feature.kind == "point":
             x_c, y_c = feature.columns[0], feature.columns[1]
             vx, vy = row[x_c], row[y_c]
@@ -368,7 +383,7 @@ class BehaviorAdapter:
             if pd.isna(ang):
                 return {"kind": "vector", "pts": []}
             anchor = self.get_feature_by_key(feature.anchor_feature) if feature.anchor_feature else None
-            if anchor is None:
+            if anchor is None or self._is_feature_hidden(row, anchor):
                 return {"kind": "vector", "pts": []}
             ax_v, ay_v = row[anchor.columns[0]], row[anchor.columns[1]]
             if pd.isna(ax_v) or pd.isna(ay_v):
@@ -450,11 +465,103 @@ class BehaviorAdapter:
     def mark_frame_absent(self, df: pd.DataFrame, sf: int) -> None:
         for f in self.features:
             for col in f.columns:
-                df.loc[sf, col] = np.nan
+                if col in df.columns:
+                    df.loc[sf, col] = np.nan
         for scol in self.state_columns:
-            if scol in df.columns:
-                if "tracking_state" in scol:
-                    df.loc[sf, scol] = "not_present"
+            if scol in df.columns and "tracking_state" in scol:
+                df.loc[sf, scol] = "not_present"
+
+    def clear_feature(self, df: pd.DataFrame, sf: int, feature: FeatureSpec, state_val: str = "not_present") -> List[str]:
+        """Clear ``feature`` coordinates at ``sf`` and update its state column."""
+        cleared: List[str] = []
+        for col in feature.columns:
+            if col in df.columns:
+                df.loc[sf, col] = np.nan
+                cleared.append(col)
+        if feature.state_col and feature.state_col in df.columns:
+            df.loc[sf, feature.state_col] = state_val
+        return cleared
+
+    def clear_state_group(self, df: pd.DataFrame, sf: int, col: str, value: str) -> List[str]:
+        """Clear coordinates belonging to state column ``col`` when set to an absent/hidden value."""
+        if col in ("tracking_state", "head_tracking_state") and value in ("not_present", "absent", "blink"):
+            self.mark_frame_absent(df, sf)
+            if col in df.columns:
+                df.loc[sf, col] = value
+            return [c for f in self.features for c in f.columns if c in df.columns]
+        if value in ("not_present", "absent", "blink", "cricket_not_present"):
+            cleared: List[str] = []
+            for f in self.features:
+                if f.state_col == col:
+                    cleared.extend(self.clear_feature(df, sf, f, state_val=value))
+            return cleared
+        return []
+
+    def _inpaint_old_overlays_rgb(
+        self,
+        img_rgb: np.ndarray,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+        region_box: Optional[Tuple[int, int, int, int]] = None,
+    ) -> np.ndarray:
+        """Erase previously baked-in overlays from ``img_rgb`` when raw source video is unavailable."""
+        out = img_rgb.copy()
+        h, w = out.shape[:2]
+        mask = np.zeros((h, w), dtype=np.uint8)
+        for feat in self.features:
+            ov = self.get_feature_overlay(orig_df, sf, vf, feat)
+            pts = ov.get("pts", [])
+            if feat.kind == "point" and len(pts) == 1:
+                px = (int(round(pts[0][0])), int(round(pts[0][1])))
+                cv2.circle(mask, px, 11, 255, -1)
+            elif feat.kind == "vector" and len(pts) == 2:
+                p0 = (int(round(pts[0][0])), int(round(pts[0][1])))
+                p1 = (int(round(pts[1][0])), int(round(pts[1][1])))
+                cv2.line(mask, p0, p1, 255, 11)
+                cv2.circle(mask, p1, 9, 255, -1)
+            elif feat.kind == "polyline" and len(pts) >= 2:
+                poly = np.array([[int(round(x)), int(round(y))] for x, y in pts], dtype=np.int32)
+                cv2.polylines(mask, [poly], False, 255, 11)
+                for p in poly:
+                    cv2.circle(mask, tuple(p), 7, 255, -1)
+            elif feat.kind == "ellipse" and "axes" in ov:
+                c = ov["center"]
+                ax = ov["axes"]
+                cv2.ellipse(
+                    mask,
+                    (int(round(c[0])), int(round(c[1]))),
+                    (max(1, int(round(ax[0]))), max(1, int(round(ax[1])))),
+                    float(ov["angle_deg"]),
+                    0.0,
+                    360.0,
+                    255,
+                    11,
+                )
+        if region_box is not None:
+            rx0, ry0, rx1, ry1 = region_box
+            roi_mask = np.zeros((h, w), dtype=np.uint8)
+            roi_mask[max(0, ry0) : min(h, ry1), max(0, rx0) : min(w, rx1)] = 255
+            mask = cv2.bitwise_and(mask, roi_mask)
+        if np.any(mask):
+            out = cv2.inpaint(out, mask, 5, cv2.INPAINT_TELEA)
+        return out
+
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        """Return a clean RGB canvas free of stale baked-in markers/traces before drawing updated overlays."""
+        if raw_rgb is not None:
+            if raw_rgb.shape[:2] != (self.vh, self.vw):
+                return cv2.resize(raw_rgb, (self.vw, self.vh), interpolation=cv2.INTER_AREA)
+            return raw_rgb.copy()
+        return self._inpaint_old_overlays_rgb(tracked_rgb, orig_df, sf, vf)
 
     def recompute_derived(self, df: pd.DataFrame, touched_sfs: Optional[Set[int]] = None) -> None:
         pass
@@ -629,6 +736,111 @@ class ZfishRheotaxisAdapter(BehaviorAdapter):
                 df.loc[sf, "right_eye_y_mm"] = round(float(hy) - hs * uy, 4)
             df.loc[sf, "head_tracking_state"] = "visible"
 
+    def clear_feature(self, df: pd.DataFrame, sf: int, feature: FeatureSpec, state_val: str = "not_present") -> List[str]:
+        if feature.key in ("head", "left_eye", "right_eye", "heading"):
+            self.mark_frame_absent(df, sf)
+            return [c for f in self.features for c in f.columns if c in df.columns]
+        cleared = super().clear_feature(df, sf, feature, state_val=state_val)
+        if feature.key == "tail":
+            for c in ("tail_length_mm", "tail_tip_angle_deg", "tail_mean_curvature_rad_mm", "tail_max_curvature_rad_mm"):
+                if c in df.columns:
+                    df.loc[sf, c] = np.nan
+                    cleared.append(c)
+        return cleared
+
+    def clear_state_group(self, df: pd.DataFrame, sf: int, col: str, value: str) -> List[str]:
+        if col in ("tracking_state", "head_tracking_state") and value in ("not_present", "absent"):
+            self.mark_frame_absent(df, sf)
+            return [c for f in self.features for c in f.columns if c in df.columns]
+        if col == "tail_tracking_state" and value in ("not_present", "occluded", "absent"):
+            tail_f = self.get_feature_by_key("tail")
+            if tail_f is not None:
+                return self.clear_feature(df, sf, tail_f, state_val=value)
+        return []
+
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        out = tracked_rgb.copy()
+        row = df.iloc[sf]
+        h_st = str(row["head_tracking_state"]) if "head_tracking_state" in row.index and pd.notna(row["head_tracking_state"]) else "visible"
+        t_st = str(row["tail_tracking_state"]) if "tail_tracking_state" in row.index and pd.notna(row["tail_tracking_state"]) else "visible"
+        hx_mm = row["head_x_mm"] if "head_x_mm" in row.index else np.nan
+        hy_mm = row["head_y_mm"] if "head_y_mm" in row.index else np.nan
+        head_ok = (h_st != "not_present") and pd.notna(hx_mm) and pd.notna(hy_mm)
+
+        zx0, zy0 = self._zoom_origin(vf)
+        sx_l = self.LEFT_W / float(self.raw_w)
+        sy_l = self.PAN_H / float(self.raw_h)
+
+        if raw_rgb is not None:
+            left_p = cv2.resize(raw_rgb, (self.LEFT_W, self.PAN_H), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(
+                left_p,
+                (int(round(zx0 * sx_l)), int(round(zy0 * sy_l))),
+                (int(round((zx0 + 2 * self.CROP_HALF) * sx_l)), int(round((zy0 + 2 * self.CROP_HALF) * sy_l))),
+                (180, 255, 0),
+                1,
+            )
+            if head_ok:
+                hx_px = float(hx_mm) * self.PX_PER_MM
+                hy_px = float(self.raw_h - 1) - float(hy_mm) * self.PX_PER_MM
+                cv2.circle(left_p, (int(round(hx_px * sx_l)), int(round(hy_px * sy_l))), 4, (80, 255, 50), -1, cv2.LINE_AA)
+            if "water_flow" in row.index and str(row["water_flow"]) == "ON":
+                cv2.arrowedLine(left_p, (self.LEFT_W - 30, 18), (self.LEFT_W - 30, 56), (40, 180, 255), 2, cv2.LINE_AA, tipLength=0.35)
+                cv2.putText(left_p, "FLOW", (self.LEFT_W - 58, 72), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 200, 255), 1, cv2.LINE_AA)
+
+            crop = raw_rgb[zy0 : zy0 + 2 * self.CROP_HALF, zx0 : zx0 + 2 * self.CROP_HALF]
+            right_p = cv2.resize(crop, (self.RIGHT_W, self.PAN_H), interpolation=cv2.INTER_LINEAR)
+            if head_ok:
+                cv2.putText(right_p, "L-eye (cyan) | R-eye (mag) | Head (grn) | Tail0..8", (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (245, 240, 240), 1, cv2.LINE_AA)
+            else:
+                cv2.putText(right_p, "NOT PRESENT (out of view)", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 140, 90), 2, cv2.LINE_AA)
+
+            out[: self.PAN_H, : self.LEFT_W] = left_p
+            out[: self.PAN_H, self.LEFT_W : self.LEFT_W + self.RIGHT_W] = right_p
+        else:
+            out = self._inpaint_old_overlays_rgb(out, orig_df, sf, vf, region_box=(0, 0, self.LEFT_W + self.RIGHT_W, self.PAN_H))
+            if head_ok:
+                hx_px = float(hx_mm) * self.PX_PER_MM
+                hy_px = float(self.raw_h - 1) - float(hy_mm) * self.PX_PER_MM
+                # Also erase any previous green head dot in left panel if old head differed
+                ohx, ohy = orig_df.iloc[sf].get("head_x_mm", np.nan), orig_df.iloc[sf].get("head_y_mm", np.nan)
+                if pd.notna(ohx) and pd.notna(ohy):
+                    ohp = (int(round(float(ohx) * self.PX_PER_MM * sx_l)), int(round((float(self.raw_h - 1) - float(ohy) * self.PX_PER_MM) * sy_l)))
+                    lmask = np.zeros(out.shape[:2], dtype=np.uint8)
+                    cv2.circle(lmask, ohp, 7, 255, -1)
+                    out = cv2.inpaint(out, lmask, 4, cv2.INPAINT_TELEA)
+                cv2.circle(out, (int(round(hx_px * sx_l)), int(round(hy_px * sy_l))), 4, (80, 255, 50), -1, cv2.LINE_AA)
+
+        # Repaint clean bottom HUD with updated CSV metrics
+        if self.vh > self.PAN_H:
+            out[self.PAN_H :, :] = np.array([30, 24, 22], dtype=np.uint8)
+            t_s = float(row["time_s"]) if "time_s" in row.index and pd.notna(row["time_s"]) else sf / max(self.raw_fps, 1.0)
+            wflow = str(row["water_flow"]) if "water_flow" in row.index and pd.notna(row["water_flow"]) else "N/A"
+            h_str = f"({float(hx_mm):.2f},{float(hy_mm):.2f})mm" if head_ok else "N/A"
+            spd_v = row.get("head_speed_mm_s", np.nan)
+            spd_str = f"{float(spd_v):.1f}mm/s" if (head_ok and pd.notna(spd_v)) else "N/A"
+            rel_v = row.get("heading_rel_flow_deg", np.nan)
+            rel_str = f"{float(rel_v):+.1f}deg" if (head_ok and pd.notna(rel_v)) else "N/A"
+            eye_v = row.get("inter_eye_dist_mm", np.nan)
+            eye_str = f"{float(eye_v):.3f}mm" if (head_ok and pd.notna(eye_v)) else "N/A"
+            tl_v = row.get("tail_length_mm", np.nan)
+            tl_str = f"{float(tl_v):.2f}mm" if (head_ok and pd.notna(tl_v)) else "N/A"
+            tip_v = row.get("tail_tip_angle_deg", np.nan)
+            tip_str = f"{float(tip_v):+.1f}deg" if pd.notna(tip_v) else "N/A"
+            mc_v = row.get("tail_max_curvature_rad_mm", np.nan)
+            mc_str = f"{float(mc_v):.2f}" if pd.notna(mc_v) else "N/A"
+            cv2.putText(out, f"t={t_s:5.2f}s (f={sf}) | Flow: {wflow} | Head={h_str} spd={spd_str} hdg_rel={rel_str}", (14, self.PAN_H + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.49, (250, 245, 240), 1, cv2.LINE_AA)
+            cv2.putText(out, f"EyeSep={eye_str} | TailLen={tl_str} | TipBend={tip_str} | MaxCurv={mc_str}rad/mm | State: H={h_st} T={t_st}", (14, self.PAN_H + 48), cv2.FONT_HERSHEY_SIMPLEX, 0.47, (255, 225, 130), 1, cv2.LINE_AA)
+        return out
+
     def mark_frame_absent(self, df: pd.DataFrame, sf: int) -> None:
         super().mark_frame_absent(df, sf)
         for c in (
@@ -782,9 +994,71 @@ class PredationAdapter(BehaviorAdapter):
                 deg = _wrap_deg_pm180(math.degrees(math.atan2(float(wy) - float(by), float(wx) - float(bx))))
                 df.loc[sf, f"{self.pred}_heading_deg"] = round(float(deg), 2)
 
+    def clear_feature(self, df: pd.DataFrame, sf: int, feature: FeatureSpec, state_val: str = "not_present") -> List[str]:
+        cleared: List[str] = []
+        if feature.key == "cricket":
+            for c in ("cricket_x_cm", "cricket_y_cm", "cricket_speed_cm_s", "nose_cricket_dist_cm", "heading_rel_cricket_deg", f"{self.pred}_cricket_dist_cm"):
+                if c in df.columns:
+                    df.loc[sf, c] = np.nan
+                    cleared.append(c)
+            if "cricket_tracking_state" in df.columns:
+                df.loc[sf, "cricket_tracking_state"] = state_val
+            return cleared
+        for f in self.features:
+            if f.key != "cricket":
+                cleared.extend(super().clear_feature(df, sf, f, state_val=state_val))
+        for c in (f"{self.pred}_speed_cm_s", "nose_cricket_dist_cm", "heading_rel_cricket_deg", f"{self.pred}_cricket_dist_cm"):
+            if c in df.columns:
+                df.loc[sf, c] = np.nan
+                cleared.append(c)
+        return cleared
+
+    def clear_state_group(self, df: pd.DataFrame, sf: int, col: str, value: str) -> List[str]:
+        if col == "cricket_tracking_state" and value in ("not_present", "absent"):
+            cr_f = self.get_feature_by_key("cricket")
+            return self.clear_feature(df, sf, cr_f, state_val=value) if cr_f else []
+        if col == f"{self.pred}_tracking_state" and value in ("not_present", "absent"):
+            pb_f = self.get_feature_by_key("pred_body")
+            return self.clear_feature(df, sf, pb_f, state_val=value) if pb_f else []
+        if col == "tracking_state" and value in ("not_present", "absent"):
+            self.mark_frame_absent(df, sf)
+            return [c for f in self.features for c in f.columns if c in df.columns]
+        return []
+
     def mark_frame_absent(self, df: pd.DataFrame, sf: int) -> None:
-        df.loc[sf, ["cricket_x_cm", "cricket_y_cm", "cricket_speed_cm_s", "nose_cricket_dist_cm", "heading_rel_cricket_deg", f"{self.pred}_cricket_dist_cm"]] = np.nan
-        df.loc[sf, "cricket_tracking_state"] = "not_present"
+        super().mark_frame_absent(df, sf)
+        for c in (f"{self.pred}_speed_cm_s", "cricket_speed_cm_s", "nose_cricket_dist_cm", "heading_rel_cricket_deg", f"{self.pred}_cricket_dist_cm"):
+            if c in df.columns:
+                df.loc[sf, c] = np.nan
+
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        out = tracked_rgb.copy()
+        if raw_rgb is not None:
+            out[: self.PAN_H, : self.LEFT_W] = cv2.resize(raw_rgb, (self.LEFT_W, self.PAN_H), interpolation=cv2.INTER_AREA)
+        else:
+            out = self._inpaint_old_overlays_rgb(out, orig_df, sf, vf, region_box=(0, 0, self.LEFT_W, self.PAN_H))
+        # Clean right schematic panel
+        out[: self.PAN_H, self.LEFT_W :] = np.array([28, 32, 38], dtype=np.uint8)
+        w_px = int(round(self.ARENA_W_CM * self.PX_PER_CM))
+        h_px = int(round(self.ARENA_H_CM * self.PX_PER_CM))
+        cv2.rectangle(out, (self.ox, self.oy), (self.ox + w_px, self.oy + h_px), (235, 240, 246), -1)
+        for gx_cm in range(5, 45, 5):
+            px = int(round(self.ox + gx_cm * self.PX_PER_CM))
+            cv2.line(out, (px, self.oy), (px, self.oy + h_px), (210, 218, 228), 1)
+        for gy_cm in range(5, 38, 5):
+            py = int(round(self.oy + (self.ARENA_H_CM - gy_cm) * self.PX_PER_CM))
+            cv2.line(out, (self.ox, py), (self.ox + w_px, py), (210, 218, 228), 1)
+        cv2.rectangle(out, (self.ox, self.oy), (self.ox + w_px, self.oy + h_px), (90, 105, 125), 2)
+        cv2.putText(out, f"Rectified Arena ({int(self.ARENA_W_CM)} x {int(self.ARENA_H_CM)} cm)", (self.ox, max(20, self.oy - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 240, 245), 1, cv2.LINE_AA)
+        return out
 
     def recompute_derived(self, df: pd.DataFrame, touched_sfs: Optional[Set[int]] = None) -> None:
         p = self.pred
@@ -857,6 +1131,29 @@ class LoomingAdapter(BehaviorAdapter):
         if "in_shelter" in df.columns:
             df["in_shelter"] = x >= 50.0
 
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        out = tracked_rgb.copy()
+        if raw_rgb is not None:
+            out[:540, :] = cv2.resize(raw_rgb, (self.vw, 540), interpolation=cv2.INTER_AREA)
+        else:
+            out = self._inpaint_old_overlays_rgb(out, orig_df, sf, vf, region_box=(0, 0, self.vw, 540))
+        out[540:, :] = np.array([28, 32, 38], dtype=np.uint8)
+        w_px = int(round(self.ARENA_W_CM * self.PX_PER_CM))
+        h_px = int(round(self.ARENA_H_CM * self.PX_PER_CM))
+        cv2.rectangle(out, (self.OX, self.OY), (self.OX + w_px, self.OY + h_px), (235, 240, 246), -1)
+        sh_x = int(round(self.OX + 50.0 * self.PX_PER_CM))
+        cv2.rectangle(out, (sh_x, self.OY), (self.OX + w_px, self.OY + h_px), (246, 224, 220), -1)
+        cv2.rectangle(out, (self.OX, self.OY), (self.OX + w_px, self.OY + h_px), (90, 105, 125), 2)
+        return out
+
 
 class OpenFieldAdapter(BehaviorAdapter):
     """Adapter for Open-Field Spotlight (`1200x480`, right 50x50 cm schematic)."""
@@ -887,6 +1184,30 @@ class OpenFieldAdapter(BehaviorAdapter):
 
     def world_to_video_px(self, wx: float, wy: float, vf: int, feature: FeatureSpec) -> Optional[Tuple[float, float]]:
         return (self.OX + float(wx) * self.PX_PER_CM, self.OY + (self.ARENA_H_CM - float(wy)) * self.PX_PER_CM)
+
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        out = tracked_rgb.copy()
+        if raw_rgb is not None:
+            out[:, :640] = cv2.resize(raw_rgb, (640, self.vh), interpolation=cv2.INTER_AREA)
+        else:
+            out = self._inpaint_old_overlays_rgb(out, orig_df, sf, vf, region_box=(0, 0, 640, self.vh))
+        out[:, 640:] = np.array([28, 32, 38], dtype=np.uint8)
+        cv2.rectangle(out, (self.OX, self.OY), (self.OX + 356, self.OY + 356), (235, 240, 246), -1)
+        for step_cm in range(10, 50, 10):
+            px = int(round(self.OX + step_cm * self.PX_PER_CM))
+            py = int(round(self.OY + step_cm * self.PX_PER_CM))
+            cv2.line(out, (px, self.OY), (px, self.OY + 356), (210, 218, 228), 1)
+            cv2.line(out, (self.OX, py), (self.OX + 356, py), (210, 218, 228), 1)
+        cv2.rectangle(out, (self.OX, self.OY), (self.OX + 356, self.OY + 356), (90, 105, 125), 2)
+        return out
 
 
 class HBoxAdapter(BehaviorAdapter):
@@ -924,6 +1245,30 @@ class HBoxAdapter(BehaviorAdapter):
         x = df["x_cm"].to_numpy(dtype=np.float64)
         st = df["tracking_state"].astype(str).to_numpy()
         df["zone"] = np.where(st == "not_present", "not_present", np.where(x < 20.0, "refuge", np.where(x <= 55.0, "corridor", "feeding_zone")))
+
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        out = tracked_rgb.copy()
+        if raw_rgb is not None:
+            out[:328, :] = cv2.resize(raw_rgb, (self.vw, 328), interpolation=cv2.INTER_AREA)
+        else:
+            out = self._inpaint_old_overlays_rgb(out, orig_df, sf, vf, region_box=(0, 0, self.vw, 328))
+        out[328:, :] = np.array([28, 32, 38], dtype=np.uint8)
+        x0, y0, x1, y1 = self.editable_rect_px(vf)
+        cv2.rectangle(out, (x0, y0), (x1, y1), (235, 240, 246), -1)
+        x_r = int(round(self.OX + 20.0 * self.PX_PER_CM))
+        x_f = int(round(self.OX + 55.0 * self.PX_PER_CM))
+        cv2.line(out, (x_r, y0), (x_r, y1), (160, 170, 185), 1)
+        cv2.line(out, (x_f, y0), (x_f, y1), (160, 170, 185), 1)
+        cv2.rectangle(out, (x0, y0), (x1, y1), (90, 105, 125), 2)
+        return out
 
 
 class PoleDescentAdapter(BehaviorAdapter):
@@ -989,6 +1334,29 @@ class PoleDescentAdapter(BehaviorAdapter):
                 np.where(y >= half, "NW", "SW"),
             )
 
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        out = tracked_rgb.copy()
+        if raw_rgb is not None:
+            out[: self.raw_h, : self.left_w] = cv2.resize(raw_rgb, (self.left_w, self.raw_h), interpolation=cv2.INTER_AREA)
+        else:
+            out = self._inpaint_old_overlays_rgb(out, orig_df, sf, vf, region_box=(0, 0, self.left_w, self.raw_h))
+        out[:, self.left_w :] = np.array([28, 32, 38], dtype=np.uint8)
+        cv2.rectangle(out, (self.ax0, self.ay0), (self.ax0 + self.arena_px, self.ay0 + self.arena_px), (235, 240, 246), -1)
+        mid_x = self.ax0 + self.arena_px // 2
+        mid_y = self.ay0 + self.arena_px // 2
+        cv2.line(out, (mid_x, self.ay0), (mid_x, self.ay0 + self.arena_px), (190, 198, 210), 1)
+        cv2.line(out, (self.ax0, mid_y), (self.ax0 + self.arena_px, mid_y), (190, 198, 210), 1)
+        cv2.rectangle(out, (self.ax0, self.ay0), (self.ax0 + self.arena_px, self.ay0 + self.arena_px), (90, 105, 125), 2)
+        return out
+
 
 class PupilAdapter(BehaviorAdapter):
     """Adapter for Head-Fixed Pupil (`raw_w x (raw_h + 80)`, direct 1:1 eye video)."""
@@ -1027,6 +1395,41 @@ class PupilAdapter(BehaviorAdapter):
 
     def state_choices(self, col: str) -> List[str]:
         return ["visible", "blink", "occluded"]
+
+    def mark_frame_absent(self, df: pd.DataFrame, sf: int) -> None:
+        for f in self.features:
+            for col in f.columns:
+                if col in df.columns:
+                    df.loc[sf, col] = np.nan
+        if "tracking_state" in df.columns:
+            df.loc[sf, "tracking_state"] = "blink"
+
+    def clear_feature(self, df: pd.DataFrame, sf: int, feature: FeatureSpec, state_val: str = "blink") -> List[str]:
+        self.mark_frame_absent(df, sf)
+        return [c for f in self.features for c in f.columns if c in df.columns]
+
+    def build_clean_base_rgb(
+        self,
+        tracked_rgb: np.ndarray,
+        raw_rgb: Optional[np.ndarray],
+        df: pd.DataFrame,
+        orig_df: pd.DataFrame,
+        sf: int,
+        vf: int,
+    ) -> np.ndarray:
+        out = tracked_rgb.copy()
+        if raw_rgb is not None:
+            out[: self.raw_h, : self.raw_w] = cv2.resize(raw_rgb, (self.raw_w, self.raw_h), interpolation=cv2.INTER_AREA)
+        else:
+            out = self._inpaint_old_overlays_rgb(out, orig_df, sf, vf, region_box=(0, 0, self.raw_w, self.raw_h))
+        if self.vh > self.raw_h:
+            out[self.raw_h :, :] = np.array([28, 30, 34], dtype=np.uint8)
+            row = df.iloc[sf]
+            st = str(row.get("tracking_state", "visible"))
+            diam = row.get("pupil_diam_px", np.nan)
+            d_str = f"{float(diam):.1f}px" if pd.notna(diam) else "N/A"
+            cv2.putText(out, f"f={sf} | D={d_str} | State: {st}", (12, self.raw_h + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (235, 240, 245), 1, cv2.LINE_AA)
+        return out
 
 
 class GenericSchemaAdapter(BehaviorAdapter):
@@ -1272,7 +1675,13 @@ class EditSession:
     def redo(self) -> Optional[int]:
         return self._apply_undo_redo(self._redo_stack, self._undo_stack)
 
-    def _blend_stride_neighbors(self, vf: int) -> Set[int]:
+    def _blend_stride_neighbors(
+        self,
+        vf: int,
+        prop_cols: Optional[List[str]] = None,
+        prop_states: Optional[List[str]] = None,
+        force_propagate: bool = False,
+    ) -> Set[int]:
         """Smoothly blend edits at video frame ``vf`` across surrounding sub-stride source frames."""
         stride = max(1, self.media.frame_stride)
         sf = self.source_frame(vf)
@@ -1281,8 +1690,14 @@ class EditSession:
             return touched
 
         n = len(self.df)
-        num_cols = [c for f in self.adapter.features for c in f.columns if f.kind != "vector" and c in self.df.columns]
-        ang_cols = [f.columns[0] for f in self.adapter.features if f.kind == "vector" and f.columns[0] in self.df.columns]
+        if prop_cols is None:
+            num_cols = [c for f in self.adapter.features for c in f.columns if f.kind != "vector" and c in self.df.columns]
+            ang_cols = [f.columns[0] for f in self.adapter.features if f.kind == "vector" and f.columns[0] in self.df.columns]
+        else:
+            vec_set = {f.columns[0] for f in self.adapter.features if f.kind == "vector"}
+            num_cols = [c for c in prop_cols if c in self.df.columns and c not in vec_set]
+            ang_cols = [c for c in prop_cols if c in self.df.columns and c in vec_set]
+        state_cols = [sc for sc in (prop_states if prop_states is not None else self.adapter.state_columns) if sc in self.df.columns]
 
         for direction, nb_vf in ((-1, vf - 1), (1, vf + 1)):
             if nb_vf < 0 or nb_vf >= self.media.video_frame_count:
@@ -1290,7 +1705,7 @@ class EditSession:
             nb_sf = self.source_frame(nb_vf)
             if nb_sf == sf:
                 continue
-            if nb_vf in self.edited_video_frames:
+            if (not force_propagate) and (nb_vf in self.edited_video_frames):
                 lo_s, hi_s = (nb_sf, sf) if direction < 0 else (sf, nb_sf)
                 self._interpolate_source_range(lo_s, hi_s, num_cols, ang_cols)
                 touched.update(range(lo_s, hi_s + 1))
@@ -1303,7 +1718,7 @@ class EditSession:
                             self.df.loc[idx, c] = self.df.loc[sf, c]
                         for ac in ang_cols:
                             self.df.loc[idx, ac] = self.df.loc[sf, ac]
-                        for sc in self.adapter.state_columns:
+                        for sc in state_cols:
                             self.df.loc[idx, sc] = self.df.loc[sf, sc]
                         touched.add(idx)
         return touched
@@ -1341,7 +1756,14 @@ class EditSession:
         elif feature.kind == "ellipse":
             self.adapter.apply_ellipse_edit(self.df, sf, feature, world_pts)
 
-        touched = self._blend_stride_neighbors(vf)
+        # Ensure whole-frame tracking_state is no longer stuck in absent/not_present when editing
+        if "tracking_state" in self.df.columns and str(self.df.loc[sf, "tracking_state"]) in ("not_present", "absent", "blink"):
+            self.df.loc[sf, "tracking_state"] = "visible"
+
+        prop_states = [feature.state_col] if feature.state_col else []
+        if "tracking_state" in self.df.columns and "tracking_state" not in prop_states:
+            prop_states.append("tracking_state")
+        touched = self._blend_stride_neighbors(vf, prop_cols=list(feature.columns), prop_states=prop_states)
         self.edited_video_frames.setdefault(vf, set()).add(feature.key)
         self.adapter.recompute_derived(self.df, touched)
 
@@ -1351,11 +1773,17 @@ class EditSession:
         lo = max(0, sf - stride)
         hi = min(len(self.df) - 1, sf + stride)
         self._push_undo(lo, hi)
+        cleared_cols: List[str] = []
         if col in self.df.columns:
             self.df.loc[sf, col] = value
-            if value == "not_present" and col == "tracking_state":
-                self.adapter.mark_frame_absent(self.df, sf)
-        touched = self._blend_stride_neighbors(vf)
+            cleared_cols = self.adapter.clear_state_group(self.df, sf, col, value)
+        prop_states = [col] + (["tracking_state"] if "tracking_state" in self.df.columns and col != "tracking_state" else [])
+        touched = self._blend_stride_neighbors(
+            vf,
+            prop_cols=cleared_cols if cleared_cols else None,
+            prop_states=prop_states,
+            force_propagate=bool(cleared_cols),
+        )
         self.edited_video_frames.setdefault(vf, set()).add(f"state:{col}")
         self.adapter.recompute_derived(self.df, touched)
 
@@ -1366,8 +1794,23 @@ class EditSession:
         hi = min(len(self.df) - 1, sf + stride)
         self._push_undo(lo, hi)
         self.adapter.mark_frame_absent(self.df, sf)
-        touched = self._blend_stride_neighbors(vf)
+        touched = self._blend_stride_neighbors(vf, force_propagate=True)
         self.edited_video_frames.setdefault(vf, set()).add("absent")
+        self.adapter.recompute_derived(self.df, touched)
+
+    def mark_feature_absent(self, vf: int, feature: FeatureSpec) -> None:
+        sf = self.source_frame(vf)
+        stride = max(1, self.media.frame_stride)
+        lo = max(0, sf - stride)
+        hi = min(len(self.df) - 1, sf + stride)
+        self._push_undo(lo, hi)
+        default_st = "blink" if isinstance(self.adapter, PupilAdapter) else "not_present"
+        cleared_cols = self.adapter.clear_feature(self.df, sf, feature, state_val=default_st)
+        prop_states = [feature.state_col] if feature.state_col else []
+        if "tracking_state" in self.df.columns and "tracking_state" not in prop_states:
+            prop_states.append("tracking_state")
+        touched = self._blend_stride_neighbors(vf, prop_cols=cleared_cols, prop_states=prop_states, force_propagate=True)
+        self.edited_video_frames.setdefault(vf, set()).add(f"{feature.key}:absent")
         self.adapter.recompute_derived(self.df, touched)
 
     def interpolate_span(self, vf_a: int, vf_b: int, feature_key: Optional[str] = None) -> int:
@@ -1456,11 +1899,18 @@ def find_native_tracker(csv_path: Path, raw_video: Optional[Path], adapter: Beha
     return None
 
 
-def _draw_updated_overlays_on_frame(frame_bgr: np.ndarray, session: EditSession, vf: int) -> np.ndarray:
-    """Paint updated CSV overlays onto an existing verification frame (fast_overlay fallback)."""
-    out = frame_bgr.copy()
+def _draw_updated_overlays_on_frame(
+    frame_bgr: np.ndarray,
+    session: EditSession,
+    vf: int,
+    raw_rgb: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Rebuild clean base imagery for edited frame ``vf`` and draw updated CSV overlays (fast_overlay)."""
     sf = session.source_frame(vf)
     ad = session.adapter
+    tracked_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    clean_rgb = ad.build_clean_base_rgb(tracked_rgb, raw_rgb, session.df, session.orig_df, sf, vf)
+    out = cv2.cvtColor(clean_rgb, cv2.COLOR_RGB2BGR)
 
     for feat in ad.features:
         ov = ad.get_feature_overlay(session.df, sf, vf, feat)
@@ -1476,10 +1926,11 @@ def _draw_updated_overlays_on_frame(frame_bgr: np.ndarray, session: EditSession,
             cv2.arrowedLine(out, p0, p1, col, 2, cv2.LINE_AA, tipLength=0.35)
         elif feat.kind == "polyline" and len(pts) >= 2:
             poly = np.array([[int(round(x)), int(round(y))] for x, y in pts], dtype=np.int32)
-            cv2.polylines(out, [poly], False, (20, 20, 25), 4, cv2.LINE_AA)
-            cv2.polylines(out, [poly], False, col, 2, cv2.LINE_AA)
-            for p in poly:
-                cv2.circle(out, tuple(p), 3, col, -1, cv2.LINE_AA)
+            cv2.polylines(out, [poly], False, (40, 175, 255), 2, cv2.LINE_AA)
+            for k_i, p in enumerate(poly):
+                frac = k_i / float(max(1, len(poly) - 1))
+                p_col = (int(round(20 + 210 * frac)), int(round(210 * (1.0 - 0.7 * frac))), 255) if isinstance(ad, ZfishRheotaxisAdapter) else col
+                cv2.circle(out, tuple(p), 4 if k_i in (0, len(poly) - 1) else 3, p_col, -1, cv2.LINE_AA)
         elif feat.kind == "ellipse" and "axes" in ov:
             c = ov["center"]
             ax = ov["axes"]
@@ -1594,6 +2045,7 @@ def _render_via_fast_overlay(
         raise RuntimeError(f"Could not create temp VideoWriter: {swap_mp4}")
 
     edited_set = set(session.edited_video_frames.keys())
+    raw_reader = VideoReader(session.media.raw_video) if (session.media.raw_video is not None and session.media.raw_video.is_file()) else None
     written = 0
     try:
         vf = 0
@@ -1602,7 +2054,13 @@ def _render_via_fast_overlay(
             if not ok or fr is None:
                 break
             if vf in edited_set:
-                fr = _draw_updated_overlays_on_frame(fr, session, vf)
+                raw_rgb: Optional[np.ndarray] = None
+                if raw_reader is not None:
+                    try:
+                        _, raw_rgb = raw_reader.get_frame_rgb(session.source_frame(vf))
+                    except Exception:
+                        raw_rgb = None
+                fr = _draw_updated_overlays_on_frame(fr, session, vf, raw_rgb=raw_rgb)
             writer.write(fr)
             written += 1
             vf += 1
@@ -1611,6 +2069,8 @@ def _render_via_fast_overlay(
     finally:
         cap.release()
         writer.release()
+        if raw_reader is not None:
+            raw_reader.close()
 
     if written == 0:
         if swap_mp4.exists():
@@ -1680,8 +2140,11 @@ class EditApp:
 
         self.session: Optional[EditSession] = None
         self.reader: Optional[VideoReader] = None
+        self.raw_reader: Optional[VideoReader] = None
         self.current_vf = 0
         self._current_rgb: Optional[np.ndarray] = None
+        self._current_raw_rgb: Optional[np.ndarray] = None
+        self._current_raw_sf: Optional[int] = None
         self._photo_ref: Optional[ImageTk.PhotoImage] = None
         self._disp_geom: Tuple[float, float, float] = (0.0, 0.0, 1.0)  # ox, oy, scale
         self._last_dir = Path.cwd()
@@ -1828,7 +2291,10 @@ class EditApp:
         ttk.Label(right, text="Frame States & Absence", style="Panel.TLabel", font=("Helvetica", 12, "bold")).pack(anchor="w")
         self.states_frame = ttk.Frame(right, style="Panel.TFrame")
         self.states_frame.pack(fill=tk.X, pady=(4, 4))
-        ttk.Button(right, text="Mark Frame Absent / Not Present (NaN)", style="Warn.TButton", command=self._on_mark_absent).pack(fill=tk.X, pady=(2, 8))
+        abs_row = ttk.Frame(right, style="Panel.TFrame")
+        abs_row.pack(fill=tk.X, pady=(2, 8))
+        ttk.Button(abs_row, text="Mark Selected Absent", style="Warn.TButton", command=self._on_mark_selected_absent).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        ttk.Button(abs_row, text="Mark Frame Absent", style="Warn.TButton", command=self._on_mark_absent).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(3, 0))
 
         # 3) Temporal Interpolation
         ttk.Label(right, text="Temporal Interpolation", style="Panel.TLabel", font=("Helvetica", 12, "bold")).pack(anchor="w")
@@ -1998,9 +2464,19 @@ class EditApp:
 
         if self.reader is not None:
             self.reader.close()
+        if self.raw_reader is not None:
+            self.raw_reader.close()
+            self.raw_reader = None
+        if media.raw_video is not None and media.raw_video.is_file():
+            try:
+                self.raw_reader = VideoReader(media.raw_video)
+            except Exception:
+                self.raw_reader = None
 
         self.session = session
         self.reader = new_reader
+        self._current_raw_rgb = None
+        self._current_raw_sf = None
         self._last_dir = media.tracked_video.parent
         self._draft_pts_vid.clear()
         self._interp_a = None
@@ -2089,6 +2565,21 @@ class EditApp:
         self._redraw_canvas()
         self._redraw_timeline()
 
+    def _on_mark_selected_absent(self) -> None:
+        if self.session is None:
+            return
+        self.pause()
+        feat = self._current_feature()
+        if feat is None:
+            self._on_mark_absent()
+            return
+        self.session.mark_feature_absent(self.current_vf, feat)
+        self._refresh_edits_tree()
+        self._sync_state_readout()
+        self._redraw_canvas()
+        self._redraw_timeline()
+        self.status_var.set(f"Marked {feat.label} absent on v={self.current_vf}.")
+
     def _on_mark_absent(self) -> None:
         if self.session is None:
             return
@@ -2107,6 +2598,8 @@ class EditApp:
         actual_vf, rgb = self.reader.get_frame_rgb(vf)
         self.current_vf = actual_vf
         self._current_rgb = rgb
+        self._current_raw_rgb = None
+        self._current_raw_sf = None
 
         sf = self.session.source_frame(actual_vf)
         t_val = self.session.df["time_s"].iat[sf] if "time_s" in self.session.df.columns else actual_vf / max(self.session.media.video_fps, 1e-6)
@@ -2440,6 +2933,19 @@ class EditApp:
             self.pause()
             self.goto_frame(vf)
 
+    def _get_current_raw_rgb(self, sf: int) -> Optional[np.ndarray]:
+        if self.raw_reader is None:
+            return None
+        if self._current_raw_sf == sf and self._current_raw_rgb is not None:
+            return self._current_raw_rgb
+        try:
+            _, raw_rgb = self.raw_reader.get_frame_rgb(sf)
+            self._current_raw_rgb = raw_rgb
+            self._current_raw_sf = sf
+            return raw_rgb
+        except Exception:
+            return None
+
     def _redraw_canvas(self, hover_px: Optional[Tuple[float, float]] = None) -> None:
         c = self.video_canvas
         c.delete("all")
@@ -2450,13 +2956,23 @@ class EditApp:
             c.create_text(cw // 2, ch // 2, text="Open a tracked video and CSV to inspect and edit tracks.", fill=MUTED_FG, font=("Helvetica", 13))
             return
 
-        ih, iw = self._current_rgb.shape[:2]
+        sf = self.session.source_frame(self.current_vf)
+        is_edited = self.current_vf in self.session.edited_video_frames
+        if is_edited:
+            raw_rgb = self._get_current_raw_rgb(sf)
+            disp_rgb = self.session.adapter.build_clean_base_rgb(
+                self._current_rgb, raw_rgb, self.session.df, self.session.orig_df, sf, self.current_vf
+            )
+        else:
+            disp_rgb = self._current_rgb
+
+        ih, iw = disp_rgb.shape[:2]
         scale = max(0.05, min((cw - 8) / float(max(1, iw)), (ch - 8) / float(max(1, ih))))
         nw, nh = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
         ox, oy = (cw - nw) / 2.0, (ch - nh) / 2.0
         self._disp_geom = (ox, oy, scale)
 
-        pil_img = Image.fromarray(self._current_rgb).resize((nw, nh), Image.Resampling.BILINEAR)
+        pil_img = Image.fromarray(disp_rgb).resize((nw, nh), Image.Resampling.BILINEAR)
         self._photo_ref = ImageTk.PhotoImage(pil_img)
         c.create_image(cw // 2, ch // 2, image=self._photo_ref, anchor=tk.CENTER)
 
@@ -2468,9 +2984,7 @@ class EditApp:
             cx1, cy1 = self._video_to_canvas_px(rx1, ry1)
             c.create_rectangle(cx0, cy0, cx1, cy1, outline=CYAN_ACCENT, width=2, dash=(6, 4))
 
-        # Draw live overlays from working DataFrame
-        sf = self.session.source_frame(self.current_vf)
-        is_edited = self.current_vf in self.session.edited_video_frames
+        # Draw live overlays from working DataFrame (hidden automatically when absent/occluded)
         for feat in self.session.adapter.features:
             ov = self.session.adapter.get_feature_overlay(self.session.df, sf, self.current_vf, feat)
             pts = ov.get("pts", [])
@@ -2610,6 +3124,10 @@ class EditApp:
                     if self.reader is not None:
                         self.reader.close()
                     self.reader = VideoReader(self.session.media.tracked_video)
+                    self.session.orig_df = self.session.df.copy()
+                    self.session.edited_video_frames.clear()
+                    self._refresh_edits_tree()
+                    self._redraw_timeline()
                     self.goto_frame(self.current_vf)
                 self.status_var.set(f"Saved CSV ({out_csv.name}) | Video mode: {used_mode}")
                 messagebox.showinfo(
@@ -2627,6 +3145,9 @@ class EditApp:
         if self.reader is not None:
             self.reader.close()
             self.reader = None
+        if self.raw_reader is not None:
+            self.raw_reader.close()
+            self.raw_reader = None
         try:
             self.root.destroy()
         except tk.TclError:
