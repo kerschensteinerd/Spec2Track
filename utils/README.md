@@ -19,8 +19,8 @@ python utils/convert_avi_to_mp4.py path/to/recordings --workers 2 --skip-existin
 ---
 
 ## 2. [`review_tracked_video.py`](review_tracked_video.py) — Tracked-Video QC Reviewer & Feedback Exporter
-Interactive `tkinter` viewer for inspecting any `*_tracked.mp4` verification video during Phase 1 assay development or routine cohort checks.
-- **Features:** Frame-accurate scrubbing and keyboard navigation (`Space`, `Left`/`Right`, `Shift+Arrow`, `Enter`/`M`), custom error category tags (e.g., `Head/Eyes`, `Heading`, `Tail`, `Occlusion`, `Calibration`), free-text per-frame and session-wide feedback notes, and one-click export of a structured `<stem>_feedback.md` report plus high-resolution `<stem>_feedback_frames/` contact sheets and PNG crops ready for timestamped agent refinement.
+Interactive `tkinter` viewer for inspecting any `*_tracked.mp4` verification video during Phase 1 assay development or routine cohort checks, automatically adapting its UI options to the detected behavioral assay and tracked structures (`zfish_larva`, `zfish_adult`, `zfish_rheotaxis`, `pupil`, `predation`, `predation_dunnart`, `looming`, `pole_descent`, `h_box`, `open_field`, or auto-detected custom schemas).
+- **Features:** Auto-detects assay preset, tracked structures, dynamic quick tags (with custom `+` tags), prioritized telemetry readouts, and assay-specific event jump lists (`Sync Flash`, `Struggle / Blur`, `Tail Flick`, `Water Flow Change`, `Blink`, `Close Approach`, `Stimulus Onset`, `Zone Change`, etc.), alongside manual assay-preset override, frame-accurate scrubbing (`Space`, `Left`/`Right`, `Shift+Arrow`, `M`), per-frame/session notes, and structured `<stem>_feedback.md` + `<stem>_feedback_frames/` PNG/contact-sheet export.
 
 ```bash
 # Launch file picker GUI or open a tracked video directly

@@ -44,7 +44,7 @@ For a deeper breakdown of the calibration math, temporal background models, Vite
 
 ## Implemented Assays
 
-All seven assay pipelines below were developed from the specifications archived in [`assays/*/spec.md`](prompts/README.md) and ship as self-contained scripts with both a `tkinter` GUI (launched when run with no arguments) and a headless CLI.
+All ten assay pipelines below were developed from the specifications archived in [`assays/*/spec.md`](prompts/README.md) and ship as self-contained scripts with both a `tkinter` GUI (launched when run with no arguments) and a headless CLI.
 
 ![Spec2Track Assay Gallery](docs/images/assay_gallery.png)
 
@@ -56,9 +56,12 @@ All seven assay pipelines below were developed from the specifications archived 
 | **4. Pole Descent Visual Cliff** | `32×32 in` (`81.28×81.28 cm`) checkerboard box + vertical pole & cone; tilted overhead RGB | Automatic checkerboard corner detection (`CB_RMSE < 0.5 px`); 3D pose & shallow-quadrant ID; overhead light-glare rejection | `(x, y, z)` in cm, `angle_to_shallow_deg`, `region` (`pole`/`cone`/`surface`), `quadrant` (`shallow`/`deep`) | [`assays/pole_descent/`](assays/pole_descent/README.md) · [`spec.md`](assays/pole_descent/spec.md) |
 | **5. Looming Escape** | `60×20 cm` Perspex arena with left threat zone & right red shelter; off-axis overhead red-light RGB | Perspective floor calibration; auto shelter dome & mirror-monitor detection; heading vector & velocity | `(x, y)` in cm, `speed_cm_s`, `heading_deg`, `distance_to_shelter_cm`, `stimulus` (`ON`/`OFF`) | [`assays/looming/`](assays/looming/README.md) · [`spec.md`](assays/looming/spec.md) |
 | **6. Mouse-Cricket Predation** | `45×38 cm` arena with varied crops & reflective Perspex walls; overhead off-axis camera | Auto 3D pinhole + scale-invariant detection (`p95` bg); 4-cue circular heading + nose; jump-tolerant cricket Viterbi with mouse-head occlusion | Mouse torso/nose & cricket `(x, y)` in cm, speeds, `mouse_cricket_dist_cm`, `nose_cricket_dist_cm`, `heading_rel_cricket_deg`, `cricket_tracking_state` | [`assays/predation/`](assays/predation/README.md) · [`spec.md`](assays/predation/spec.md) |
-| **7. Larval Zebrafish Rheotaxis** | Flow chamber (`~29 mm` wide, woven front/back mesh, static 0–10 s → flow 10–20 s); `500 fps` overhead mono (`0.0313253 mm/px`) | Auto wall & mesh calibration; dual static/flow `p90` bg + meniscus removal; bilateral eye-pair lock with soft wall margin & reflection rejection; 72-bin Global Heading Viterbi; wave-invariant 9-pt tail midline | `(head_x_mm, head_y_mm)`, eyes, `heading_rel_flow_deg`, `tail_0..8` `(x, y)`, `tail_length_mm`, `tail_tip_angle_deg`, curvature, `water_flow`, state flags | [`assays/zfish_rheotaxis/`](assays/zfish_rheotaxis/README.md) · [`spec.md`](assays/zfish_rheotaxis/spec.md) |
+| **7. Dunnart-Cricket Predation** | `45×38 cm` arena with varied crops & camera angles; overhead RGB | Auto 3D pinhole (`soft_l1`); `p95` bg + motion-difference prey jumps; circular heading (pale ears + fat tail); head-assigned capture occlusion & jump interpolation | Dunnart torso/nose & cricket `(x, y)` in cm, speeds, `dunnart_cricket_dist_cm`, `nose_cricket_dist_cm`, `heading_rel_cricket_deg`, `cricket_tracking_state` (`occluded_by_dunnart`) | [`assays/predation_dunnart/`](assays/predation_dunnart/README.md) · [`spec.md`](assays/predation_dunnart/spec.md) |
+| **8. Larval Zebrafish Rheotaxis** | Flow chamber (`~29 mm` wide, woven front/back mesh, static 0–10 s → flow 10–20 s); `500 fps` overhead mono (`0.0313253 mm/px`) | Auto wall & mesh calibration; dual static/flow `p90` bg + meniscus removal; bilateral eye-pair lock with soft wall margin & reflection rejection; 72-bin Global Heading Viterbi; wave-invariant 9-pt tail midline | `(head_x_mm, head_y_mm)`, eyes, `heading_rel_flow_deg`, `tail_0..8` `(x, y)`, `tail_length_mm`, `tail_tip_angle_deg`, curvature, `water_flow`, state flags | [`assays/zfish_rheotaxis/`](assays/zfish_rheotaxis/README.md) · [`spec.md`](assays/zfish_rheotaxis/spec.md) |
+| **9. Agarose Larval Eye & Tail** | Agarose-embedded head/eyes-free dorsal brightfield (`.avi`); varying camera position & magnification (`IOD ≈ 55–117 px`) | White sync-flash masking (`NaN`); rigid stage-flex compensation; masked ZNCC eye rotation (3 landmarks/eye); hybrid proximal-cantilever + isotropic distal arclength beam DP (`tail_0..8`) | `left_eye_rel_deg`, `right_eye_rel_deg`, `conjugate_eye_angle_deg`, `eye_vergence_deg`, `tail_0..8`, `tail_length_iod`, `tail_tip_angle_deg`, `tail_bend_sum_deg`, curvature | [`assays/zfish_larva/`](assays/zfish_larva/README.md) · [`spec.md`](assays/zfish_larva/spec.md) |
+| **10. Agarose Adult Head & Eyes** | Agarose-embedded head/eyes-free dorsal brightfield (`.avi`); varying mag (`IOD ≈ 300–535 px`), glare, flashes & struggles | Eye-masked 3-DOF rigid head ECC; sync-flash & `struggle` gating (`NaN`) with multi-angle FFT head re-locking; head-stabilized masked ZNCC bilateral eye rotation | `head_dx_px`, `head_dy_px`, `head_dtheta_deg`, `left_eye_rel_deg`, `right_eye_rel_deg`, `conjugate_eye_angle_deg`, `eye_vergence_deg`, `head_corr`, state flags | [`assays/zfish_adult/`](assays/zfish_adult/README.md) · [`spec.md`](assays/zfish_adult/spec.md) |
 
-> **Repository utilities ([`utils/`](utils/README.md)):** [`convert_avi_to_mp4.py`](utils/convert_avi_to_mp4.py) provides verified batch `.avi` → H.264 `.mp4` conversion; [`review_tracked_video.py`](utils/review_tracked_video.py) exports structured `.md` + PNG contact-sheet feedback during development; and [`edit_tracked_video.py`](utils/edit_tracked_video.py) provides universal schema-adaptive manual keypoint/polyline editing with `_edited.csv` export and `_tracked.mp4` updates.
+> **Repository utilities ([`utils/`](utils/README.md)):** [`convert_avi_to_mp4.py`](utils/convert_avi_to_mp4.py) provides verified batch `.avi` → H.264 `.mp4` conversion; [`review_tracked_video.py`](utils/review_tracked_video.py) automatically adapts tags, event jumpers, and telemetry to the detected assay and tracked structures while exporting `.md` + PNG contact-sheet feedback; and [`edit_tracked_video.py`](utils/edit_tracked_video.py) provides universal schema-adaptive manual keypoint/polyline editing with `_edited.csv` export and `_tracked.mp4` updates.
 
 ---
 
@@ -146,11 +149,14 @@ Spec2Track/
 │   ├── pole_descent/                     # 3D pole-descent visual cliff tracker, spec, README
 │   ├── looming/                          # Looming-evoked escape tracker, spec, README
 │   ├── predation/                        # Mouse-cricket predation tracker, spec, README
-│   └── zfish_rheotaxis/                  # 500 fps zebrafish rheotaxis eye/head/tail tracker, spec, README
+│   ├── predation_dunnart/                # Dunnart-cricket predation tracker, spec, README
+│   ├── zfish_rheotaxis/                  # 500 fps zebrafish rheotaxis eye/head/tail tracker, spec, README
+│   ├── zfish_larva/                      # Agarose-embedded larval zebrafish eye/tail tracker, spec, README
+│   └── zfish_adult/                      # Agarose-embedded adult zebrafish head/eye tracker, spec, README
 ├── utils/
 │   ├── README.md
 │   ├── convert_avi_to_mp4.py             # Verified batch AVI -> H.264 MP4 converter
-│   ├── review_tracked_video.py           # Interactive tracked-video QC reviewer & .md/PNG exporter
+│   ├── review_tracked_video.py           # Assay-adaptive QC reviewer & .md/PNG exporter
 │   └── edit_tracked_video.py             # Behavior-adaptive manual CSV/MP4 trajectory & tail editor
 └── envs/
     ├── README.md
@@ -164,7 +170,6 @@ Spec2Track/
 
 This repository accompanies an upcoming methods manuscript evaluating **Spec2Track** across multi-animal validation benchmarks, prompt-ablation trials (short vs. structured specifications and feedback turns), and independent-operator CPU reproducibility. Planned additions include:
 
-- Additional cross-species assay pipelines (dunnart predation, larval & adult zebrafish optokinetic response / visual prey capture).
 - Sealed benchmark scoring, human inter-rater annotations, and DeepLabCut / SuperAnimal / classical-baseline comparison notebooks.
 
 *Citation details will be added here upon preprint/publication release.*
