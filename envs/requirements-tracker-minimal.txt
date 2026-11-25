@@ -1,0 +1,9 @@
+# Minimal pinned dependencies for standalone H-Box and Open-Field tracking/analysis
+# scripts (Figure 4 operator reproducibility; extracted from verified `behavior_tracking` env).
+
+opencv-python==5.1.0.95
+numpy==2.5.5
+scipy==1.18.1
+pandas==2.3.3
+matplotlib==3.11.2
+pillow==13.0.0

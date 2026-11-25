@@ -1,0 +1,9 @@
+# Minimal pinned CPU runtime dependencies for all Spec2Track standalone tracking
+# and analysis scripts (zero LLM/API calls required at runtime).
+
+opencv-python==5.1.0.95
+numpy==2.5.5
+scipy==1.18.1
+pandas==2.3.3
+matplotlib==3.11.2
+pillow==13.0.0

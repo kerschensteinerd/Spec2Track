@@ -1,0 +1,59 @@
+# Scientist Workflow Guide: Creating a New Spec2Track Pipeline
+
+This guide walks through the end-to-end process of turning a new behavioral assay into a frozen, reproducible Python tracker.
+
+---
+
+## Step 1: Assemble a Representative Development Set
+
+Select **1–4 development recordings** (or short representative clips alongside full sessions) that deliberately cover the variation your frozen script must handle:
+
+- **Every lighting / stimulus state** (e.g., IR dark, visible light ON, gradual brightness drift, transitions).
+- **Challenging edge cases** (wall hugging, glossy reflections, partial occlusions, blinks, experimenter hand placing the animal).
+- **Cross-session variation** (different animals, slight camera shifts, relocated shelters or spotlights).
+- **Sidecar logs** if your acquisition rig writes them (e.g., `FrameTimestamps.csv`, `LightEventLog.csv`).
+
+*Tip:* Keep a separate **held-out test set** of unseen animals/sessions untouched until Step 5 (Freeze) if you plan to quantify accuracy for a manuscript.
+
+---
+
+## Step 2: Author the Assay Specification (`spec.md`)
+
+1. Copy [`prompts/spec_scaffold.md`](../prompts/spec_scaffold.md) to `assays/<your_assay>/spec.md`.
+2. Fill in every relevant section—focusing especially on:
+   - **Biological endpoint & failure sensitivity:** Which boundaries or metrics cannot tolerate error (e.g., doorway assignments, pupil diameter during constriction)?
+   - **Metric geometry & coordinate origin:** Exact physical dimensions (cm or mm), wall heights, target height above floor (`~1.5 cm` for adult mice), and origin `(0, 0)`.
+   - **Explicit distractors ("do NOT track"):** Reflections, specular glare, corneal IR glints, whiskers, tethers, or external mirrors.
+   - **Absence & occlusion policy:** Should hidden intervals be smoothly inferred (`occluded`) or strictly masked as `NaN` (`blink` / `not_present`)?
+
+---
+
+## Step 3: Run Agentic Synthesis & Automated Self-QC
+
+Provide `spec.md` and the development video paths to a multimodal, code-executing LLM agent. The scaffold instructs the agent to:
+
+1. **Inspect frames first** across all development videos before writing code, flagging any discrepancies between the spec and the actual footage.
+2. **Synthesize a standalone CPU Python script** (`track_<assay>.py`) with CLI flags and an embedded `tkinter` GUI.
+3. **Execute on all development videos** and inspect its own `_cal_overlay.png` and `_spotcheck.png` outputs alongside quantitative checks:
+   - Calibration reprojection `RMSE` (typically `< 1.5 px`)
+   - Frame-count integrity and coordinate bounds
+   - Step-size jump counts (`jumps > threshold`)
+   - Detected light/stimulus block durations vs. protocol
+
+---
+
+## Step 4: Visual Review & Timestamped Feedback
+
+Even when quantitative metrics look clean, always inspect `_cal_overlay.png`, `_spotcheck.png`, and a few minutes of `_tracked.mp4`. When you spot an error, give **timestamped, non-overfitting feedback** using the template in [`prompts/spec_scaffold.md`](../prompts/spec_scaffold.md):
+
+> *In `video_B` around `00:18–00:20`, the tracker leaves the torso and follows its reflection on the right wall. Inspect those frames, fix the underlying floor-masking or outlier-rejection logic (do not hardcode frame numbers), re-run all development videos, and verify both the fixed frames and `00:04–00:07` in `video_A` to confirm no regression.*
+
+---
+
+## Step 5: Freeze & Deploy Offline
+
+Once all development and regression clips pass visual and quantitative QC:
+
+1. **Freeze the bundle:** Save the final `track_<assay>.py`, any static calibration asset (e.g., `hbox_reference_bg.png`), `spec.md`, and `requirements.txt`.
+2. **Test fresh installation:** Run the frozen script on a reference video in a clean `venv` (`pip install -r requirements.txt`) with no LLM or network access.
+3. **Deploy at scale:** Process new experimental cohorts via the embedded GUI or `--no-gui --workers N --skip-existing`, keeping `_cal_overlay.png` and `_spotcheck.png` as lightweight per-session QC logs.

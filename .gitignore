@@ -1,0 +1,33 @@
+# Video and raw imaging data
+*.avi
+*.mp4
+*.mov
+*.mkv
+*.tif
+*.tiff
+*.wmv
+
+# Intermediate binary / tabular caches and tracked outputs
+*.h5
+*.hdf5
+*.npz
+*.npy
+*.parquet
+*.pickle
+*.pkl
+*_tracked.csv
+*_occupancy_summary.csv
+combined_occupancy_summary.csv
+_tracking_cache/
+
+# Python / Jupyter / OS / Secrets
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.env
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

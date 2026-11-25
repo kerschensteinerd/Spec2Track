@@ -1,0 +1,2701 @@
+"""
+H-Box Arena Mouse Tracking, Distortion Correction, Schematic Movie & CSV Export.
+
+Tracks a mouse filmed from above under IR illumination (with periodic visible-light
+blocks in the corridor and feeding zone) through an H-Box arena:
+  - Refuge (left):        X in [0, 20] cm,  Y in [0, 20] cm  (20 x 20 cm)
+  - Corridor (middle):    X in [20, 55] cm, Y in [7.5, 12.5] cm (35 x 5 cm)
+  - Feeding zone (right): X in [55, 70] cm, Y in [2.5, 17.5] cm (15 x 15 cm)
+  - Height throughout:    Z = 35 cm
+  - Origin (0, 0):        lower-left corner of the refuge floor.
+
+Usage examples:
+  python track_hbox.py                                  # opens GUI video selector
+  python track_hbox.py --gui                            # explicitly opens GUI
+  python track_hbox.py path/to/video.avi
+  python track_hbox.py path/to/video_folder --workers 2
+  python track_hbox.py path/to/video_folder --no-video --skip-existing
+  python track_hbox.py --verify-cal
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import math
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import pandas as pd
+from scipy.optimize import least_squares
+from scipy.signal import medfilt, savgol_filter
+
+
+# =============================================================================
+# Constants & Geometry
+# =============================================================================
+
+VIDEO_EXTS = {".avi", ".mp4", ".mov", ".mkv"}
+
+FRAME_W = 1000
+FRAME_H = 300
+DEFAULT_FPS = 30.0
+MOUSE_CENTROID_Z_CM = 1.5
+
+# World dimensions (cm)
+REF_X0, REF_X1 = 0.0, 20.0
+REF_Y0, REF_Y1 = 0.0, 20.0
+COR_X0, COR_X1 = 20.0, 55.0
+COR_Y0, COR_Y1 = 7.5, 12.5
+FZ_X0, FZ_X1 = 55.0, 70.0
+FZ_Y0, FZ_Y1 = 2.5, 17.5
+WALL_H = 35.0
+
+# State IDs in Viterbi trellis
+K_MAX = 5
+ST_OCC_REF_RIGHT = K_MAX + 0
+ST_OCC_FZ_TOP = K_MAX + 1
+ST_OCC_FZ_BOT = K_MAX + 2
+ST_OCC_INTERF = K_MAX + 3
+ST_OCC_BRIEF = K_MAX + 4
+N_STATES = K_MAX + 5
+
+OCC_ANCHORS = {
+    ST_OCC_REF_RIGHT: (17.5, 10.0),
+    ST_OCC_FZ_TOP: (60.5, 15.0),
+    ST_OCC_FZ_BOT: (60.5, 5.0),
+}
+
+# Occlusion boundary proximity bitflags
+EDGE_REF_RIGHT = 1
+EDGE_FZ_TOP = 2
+EDGE_FZ_BOT = 4
+
+
+@dataclass
+class ArenaCalibration:
+    """3D pinhole + radial distortion camera calibration and shifted ROIs."""
+
+    K: np.ndarray
+    dist: np.ndarray
+    rvec: np.ndarray
+    tvec: np.ndarray
+    R: np.ndarray
+    cam_pos: np.ndarray
+    rmse_px: float
+    shift_xy: Tuple[float, float]
+    lut_xy: np.ndarray            # (300, 1000, 2) float32 world (x, y) at Z=1.5 cm
+    valid_floor_mask: np.ndarray  # (300, 1000) bool
+    zone_map: np.ndarray          # (300, 1000) uint8 (1=refuge, 2=corridor, 3=fz)
+    near_occ_map: np.ndarray      # (300, 1000) uint8 bitflags
+    floor_roi: Tuple[int, int, int, int]       # (y0, y1, x0, x1)
+    fz_light_roi: Tuple[int, int, int, int]    # (y0, y1, x0, x1)
+    table_top_roi: Tuple[int, int, int, int]   # (y0, y1, x0, x1)
+    table_bot_roi: Tuple[int, int, int, int]   # (y0, y1, x0, x1)
+    fz_gain_roi: Tuple[int, int, int, int]     # (y0, y1, x0, x1)
+    interf_slices: Dict[str, List[Tuple[int, int, int, int]]]
+
+
+# =============================================================================
+# Geometry & Calibration Helpers
+# =============================================================================
+
+def _shift_box(
+    y0: int, y1: int, x0: int, x1: int, dx: int, dy: int
+) -> Tuple[int, int, int, int]:
+    """Shift an image box (y0, y1, x0, x1) by (dx, dy), clamped to frame bounds."""
+    ny0 = max(0, min(FRAME_H - 1, y0 + dy))
+    ny1 = max(ny0 + 1, min(FRAME_H, y1 + dy))
+    nx0 = max(0, min(FRAME_W - 1, x0 + dx))
+    nx1 = max(nx0 + 1, min(FRAME_W, x1 + dx))
+    return (ny0, ny1, nx0, nx1)
+
+
+def clamp_to_hbox(x: float, y: float, margin: float = 0.25) -> Tuple[float, float]:
+    """Project any (x, y) point cleanly to the nearest point inside the H-Box interior."""
+    x = float(np.clip(x, REF_X0 + margin, FZ_X1 - margin))
+    cands = []
+    # Refuge [0, 20] x [0, 20]
+    xr = min(max(x, REF_X0 + margin), REF_X1 - margin)
+    yr = min(max(y, REF_Y0 + margin), REF_Y1 - margin)
+    cands.append(((x - xr) ** 2 + (y - yr) ** 2, xr, yr))
+    # Corridor [20, 55] x [7.5, 12.5]
+    xc = min(max(x, COR_X0 - margin), COR_X1 + margin)
+    yc = min(max(y, COR_Y0 + margin), COR_Y1 - margin)
+    cands.append(((x - xc) ** 2 + (y - yc) ** 2, xc, yc))
+    # Feeding zone [55, 70] x [2.5, 17.5]
+    xf = min(max(x, FZ_X0 + margin), FZ_X1 - margin)
+    yf = min(max(y, FZ_Y0 + margin), FZ_Y1 - margin)
+    cands.append(((x - xf) ** 2 + (y - yf) ** 2, xf, yf))
+
+    _, bx, by = min(cands, key=lambda t: t[0])
+    return float(bx), float(by)
+
+
+def hbox_geodesic_dist(p1: Tuple[float, float], p2: Tuple[float, float]) -> float:
+    """Exact shortest path distance (cm) inside the H-Box arena polygon."""
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 > x2:
+        x1, y1, x2, y2 = x2, y2, x1, y1
+
+    same_ref = x2 <= REF_X1 + 0.3
+    same_cor = x1 >= COR_X0 - 0.3 and x2 <= COR_X1 + 0.3
+    same_fz = x1 >= FZ_X0 - 0.3
+    if same_ref or same_cor or same_fz:
+        return math.hypot(x2 - x1, y2 - y1)
+
+    dx = x2 - x1
+    if dx > 1e-6:
+        ok_d1 = True
+        if x1 < COR_X0 < x2:
+            yd1 = y1 + (y2 - y1) * ((COR_X0 - x1) / dx)
+            ok_d1 = (COR_Y0 + 0.15 <= yd1 <= COR_Y1 - 0.15)
+        ok_d2 = True
+        if x1 < COR_X1 < x2:
+            yd2 = y1 + (y2 - y1) * ((COR_X1 - x1) / dx)
+            ok_d2 = (COR_Y0 + 0.15 <= yd2 <= COR_Y1 - 0.15)
+        if ok_d1 and ok_d2:
+            return math.hypot(x2 - x1, y2 - y1)
+
+    if x1 < COR_X0 and x2 <= COR_X1 + 0.3:
+        d_lo, d_hi = COR_Y0 + 0.2, COR_Y1 - 0.2
+        y_line = y1 + (y2 - y1) * ((COR_X0 - x1) / max(1e-6, x2 - x1))
+        yd = min(max(y_line, d_lo), d_hi)
+        return math.hypot(COR_X0 - x1, yd - y1) + math.hypot(x2 - COR_X0, y2 - yd)
+
+    if x1 >= COR_X0 - 0.3 and x2 > COR_X1:
+        d_lo, d_hi = COR_Y0 + 0.2, COR_Y1 - 0.2
+        y_line = y1 + (y2 - y1) * ((COR_X1 - x1) / max(1e-6, x2 - x1))
+        yd = min(max(y_line, d_lo), d_hi)
+        return math.hypot(COR_X1 - x1, yd - y1) + math.hypot(x2 - COR_X1, y2 - yd)
+
+    d_lo, d_hi = COR_Y0 + 0.2, COR_Y1 - 0.2
+    yd1 = min(max(y1, d_lo), d_hi)
+    yd2 = min(max(y2, d_lo), d_hi)
+    return (
+        math.hypot(COR_X0 - x1, yd1 - y1)
+        + math.hypot(COR_X1 - COR_X0, yd2 - yd1)
+        + math.hypot(x2 - COR_X1, y2 - yd2)
+    )
+
+
+def hbox_geodesic_waypoints(
+    p1: Tuple[float, float], p2: Tuple[float, float]
+) -> List[Tuple[float, float]]:
+    """Return ordered waypoints (cm) along shortest H-Box path from p1 to p2."""
+    x1, y1 = p1
+    x2, y2 = p2
+    rev = False
+    if x1 > x2:
+        x1, y1, x2, y2 = x2, y2, x1, y1
+        rev = True
+
+    pts: List[Tuple[float, float]] = [(x1, y1)]
+    dx = x2 - x1
+    d_lo, d_hi = COR_Y0 + 0.4, COR_Y1 - 0.4
+    if x1 < COR_X0 and x2 > COR_X0:
+        yd1 = y1 + (y2 - y1) * ((COR_X0 - x1) / max(1e-6, dx))
+        if not (d_lo <= yd1 <= d_hi):
+            pts.append((COR_X0, min(max(yd1, d_lo), d_hi)))
+    if x1 < COR_X1 and x2 > COR_X1:
+        yd2 = y1 + (y2 - y1) * ((COR_X1 - x1) / max(1e-6, dx))
+        if not (d_lo <= yd2 <= d_hi):
+            pts.append((COR_X1, min(max(yd2, d_lo), d_hi)))
+    pts.append((x2, y2))
+
+    if rev:
+        pts.reverse()
+    return pts
+
+
+def zone_from_xy(x: float) -> str:
+    """Return zone name given world X coordinate in cm."""
+    if x < COR_X0:
+        return "refuge"
+    if x <= COR_X1:
+        return "corridor"
+    return "feeding_zone"
+
+
+def project_3d_points(
+    cal_K: np.ndarray,
+    cal_dist: np.ndarray,
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+    pts3d: np.ndarray,
+) -> np.ndarray:
+    """Project (N, 3) 3D world points (cm) to (N, 2) pixel coordinates."""
+    proj, _ = cv2.projectPoints(
+        np.asarray(pts3d, dtype=np.float64), rvec, tvec, cal_K, cal_dist
+    )
+    return proj.reshape(-1, 2)
+
+
+def calibrate_camera(shift_x: float = 0.0, shift_y: float = 0.0) -> ArenaCalibration:
+    """Fit 3D camera model, optionally apply pixel shift (shift_x, shift_y), build LUT & masks."""
+    correspondences = [
+        # Refuge floor (Z=0)
+        ((0.0, 20.0, 0.0), (141.5, 58.0)),
+        ((0.0, 0.0, 0.0), (141.5, 240.0)),
+        # Refuge inner top rim (Z=35)
+        ((0.0, 20.0, 35.0), (26.0, 19.0)),
+        ((0.0, 0.0, 35.0), (26.0, 276.0)),
+        ((20.0, 20.0, 35.0), (263.0, 8.0)),
+        ((20.0, 0.0, 35.0), (265.0, 274.0)),
+        # Corridor floor (Z=0)
+        ((20.0, 12.5, 0.0), (318.0, 125.0)),
+        ((20.0, 7.5, 0.0), (318.0, 172.0)),
+        ((55.0, 12.5, 0.0), (660.0, 119.0)),
+        ((55.0, 7.5, 0.0), (660.0, 167.0)),
+        # Corridor inner top rim (Z=35)
+        ((20.0, 12.5, 35.0), (265.0, 108.0)),
+        ((20.0, 7.5, 35.0), (266.0, 177.0)),
+        ((55.0, 12.5, 35.0), (757.0, 101.0)),
+        ((55.0, 7.5, 35.0), (758.0, 169.0)),
+        # Feeding zone inner top rim (Z=35)
+        ((55.0, 17.5, 35.0), (758.0, 35.0)),
+        ((55.0, 2.5, 35.0), (759.0, 230.0)),
+        ((70.0, 17.5, 35.0), (915.0, 44.0)),
+        ((70.0, 2.5, 35.0), (916.0, 224.0)),
+        # Feeding zone floor (Z=0)
+        ((55.0, 2.5, 0.0), (660.0, 210.0)),
+        ((70.0, 17.5, 0.0), (794.0, 77.0)),
+        ((70.0, 2.5, 0.0), (796.0, 211.0)),
+    ]
+
+    obj = np.array([c[0] for c in correspondences], dtype=np.float64)
+    img = np.array([c[1] for c in correspondences], dtype=np.float64)
+
+    rvec0, _ = cv2.Rodrigues(np.diag([1.0, -1.0, -1.0]))
+    rvec0 = rvec0.ravel()
+    p0 = np.array(
+        [
+            1075.0, 1020.0, 463.0, 160.0, -0.4, -0.3,
+            rvec0[0], rvec0[1], rvec0[2], -32.0, 8.0, 110.0,
+        ],
+        dtype=np.float64,
+    )
+
+    def _unpack(params: np.ndarray):
+        fx, fy, cx, cy, k1, k2 = params[:6]
+        rvec = params[6:9]
+        tvec = params[9:12]
+        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist = np.array([k1, k2, 0.0, 0.0, 0.0], dtype=np.float64)
+        return K, dist, rvec, tvec
+
+    def _resid(params: np.ndarray) -> np.ndarray:
+        K, dist, rvec, tvec = _unpack(params)
+        pred = project_3d_points(K, dist, rvec, tvec, obj)
+        return (pred - img).ravel()
+
+    res = least_squares(_resid, p0, method="lm")
+    K, dist, rvec, tvec = _unpack(res.x)
+    pred = project_3d_points(K, dist, rvec, tvec, obj)
+    err = np.linalg.norm(pred - img, axis=1)
+    rmse_px = float(np.sqrt(np.mean(err ** 2)))
+
+    # Apply camera/crop translation shift cleanly to principal point
+    K[0, 2] += float(shift_x)
+    K[1, 2] += float(shift_y)
+
+    R, _ = cv2.Rodrigues(rvec)
+    cam_pos = (-R.T @ tvec.reshape(3, 1)).ravel()
+
+    # Inverse pixel -> world (x, y) LUT at Z = MOUSE_CENTROID_Z_CM
+    us, vs = np.meshgrid(np.arange(FRAME_W, dtype=np.float64), np.arange(FRAME_H, dtype=np.float64))
+    pts_uv = np.stack([us, vs], axis=-1).reshape(-1, 1, 2)
+    norm_xy = cv2.undistortPoints(pts_uv, K, dist).reshape(-1, 2)
+    dirs_cam = np.concatenate([norm_xy, np.ones((norm_xy.shape[0], 1), dtype=np.float64)], axis=1)
+    dirs_w = (R.T @ dirs_cam.T).T
+    s = (MOUSE_CENTROID_Z_CM - cam_pos[2]) / dirs_w[:, 2]
+    pts_w = cam_pos[None, :] + s[:, None] * dirs_w
+    lut_xy = pts_w[:, :2].reshape(FRAME_H, FRAME_W, 2).astype(np.float32)
+
+    valid_mask, zone_map, near_occ_map = _build_visible_floor_mask(
+        K, dist, rvec, tvec, lut_xy, shift_x=shift_x
+    )
+    ys, xs = np.where(valid_mask)
+    floor_roi = (
+        max(0, int(ys.min()) - 4),
+        min(FRAME_H, int(ys.max()) + 5),
+        max(0, int(xs.min()) - 4),
+        min(FRAME_W, int(xs.max()) + 5),
+    )
+
+    dx_i = int(round(shift_x))
+    dy_i = int(round(shift_y))
+    fz_light_roi = _shift_box(50, 220, 760, 910, dx_i, dy_i)
+    table_top_roi = _shift_box(20, 75, 340, 480, dx_i, dy_i)
+    table_bot_roi = _shift_box(205, 275, 340, 480, dx_i, dy_i)
+    fz_gain_roi = _shift_box(55, 200, 825, 900, dx_i, dy_i)
+    interf_slices = {
+        "left": [_shift_box(25, 275, 25, 125, dx_i, dy_i)],
+        "table": [
+            _shift_box(20, 75, 340, 490, dx_i, dy_i),
+            _shift_box(205, 280, 340, 490, dx_i, dy_i),
+        ],
+        "right": [_shift_box(25, 275, 920, 990, dx_i, dy_i)],
+    }
+
+    return ArenaCalibration(
+        K=K,
+        dist=dist,
+        rvec=rvec,
+        tvec=tvec,
+        R=R,
+        cam_pos=cam_pos,
+        rmse_px=rmse_px,
+        shift_xy=(float(shift_x), float(shift_y)),
+        lut_xy=lut_xy,
+        valid_floor_mask=valid_mask,
+        zone_map=zone_map,
+        near_occ_map=near_occ_map,
+        floor_roi=floor_roi,
+        fz_light_roi=fz_light_roi,
+        table_top_roi=table_top_roi,
+        table_bot_roi=table_bot_roi,
+        fz_gain_roi=fz_gain_roi,
+        interf_slices=interf_slices,
+    )
+
+
+def _poly_pts_3d(
+    corners_xy: List[Tuple[float, float]], z: float, steps_per_edge: int = 16
+) -> np.ndarray:
+    """Sample polygon boundary densely in 3D so radial distortion curves are preserved."""
+    pts = []
+    n = len(corners_xy)
+    for i in range(n):
+        x0, y0 = corners_xy[i]
+        x1, y1 = corners_xy[(i + 1) % n]
+        for t in np.linspace(0.0, 1.0, steps_per_edge, endpoint=False):
+            pts.append(((1.0 - t) * x0 + t * x1, (1.0 - t) * y0 + t * y1, z))
+    return np.array(pts, dtype=np.float64)
+
+
+def _build_visible_floor_mask(
+    K: np.ndarray,
+    dist: np.ndarray,
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+    lut_xy: np.ndarray,
+    shift_x: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build pixel mask of visible H-Box floor (excluding 35cm wall occlusions & reflections)."""
+
+    def _fill_poly(corners_xy: List[Tuple[float, float]], z: float) -> np.ndarray:
+        m = np.zeros((FRAME_H, FRAME_W), dtype=np.uint8)
+        p3 = _poly_pts_3d(corners_xy, z)
+        p2 = np.round(project_3d_points(K, dist, rvec, tvec, p3)).astype(np.int32)
+        cv2.fillPoly(m, [p2], 1)
+        return m.astype(bool)
+
+    us, vs = np.meshgrid(np.arange(FRAME_W, dtype=np.float64), np.arange(FRAME_H, dtype=np.float64))
+
+    # 1. Refuge visible floor + doorway window
+    ref_z3 = _fill_poly([(0, 0), (20, 0), (20, 20), (0, 20)], z=3.0)
+    ys_samp = np.linspace(0.0, 20.0, 40)
+    left_z0 = project_3d_points(K, dist, rvec, tvec, np.column_stack([np.zeros(40), ys_samp, np.zeros(40)]))
+    u_ref_left_at_v = np.interp(np.arange(FRAME_H), left_z0[::-1, 1], left_z0[::-1, 0])
+    right_z35 = project_3d_points(K, dist, rvec, tvec, np.column_stack([np.full(40, 20.0), ys_samp, np.full(40, 35.0)]))
+    u_ref_right_at_v = np.interp(np.arange(FRAME_H), right_z35[::-1, 1], right_z35[::-1, 0])
+
+    ref_vis = ref_z3 & (us >= u_ref_left_at_v[:, None] - 14.0) & (us <= u_ref_right_at_v[:, None] + 2.0)
+
+    door_win = _fill_poly([(15.5, 7.3), (20.2, 7.3), (20.2, 12.7), (15.5, 12.7)], z=0.5)
+    door_win &= (us >= u_ref_right_at_v[:, None] - 2.0)
+    ref_vis = ref_vis | door_win
+
+    # 2. Corridor visible floor (strictly clipped below upper-wall reflection)
+    xs_cor = np.linspace(20.0, 55.0, 60)
+    cor_top_z0 = project_3d_points(K, dist, rvec, tvec, np.column_stack([xs_cor, np.full(60, 12.5), np.zeros(60)]))
+    cor_bot_z0 = project_3d_points(K, dist, rvec, tvec, np.column_stack([xs_cor, np.full(60, 7.5), np.zeros(60)]))
+    v_cor_top_at_u = np.interp(np.arange(FRAME_W), cor_top_z0[:, 0], cor_top_z0[:, 1])
+    v_cor_bot_at_u = np.interp(np.arange(FRAME_W), cor_bot_z0[:, 0], cor_bot_z0[:, 1])
+
+    cor_z0 = _fill_poly([(20, 7.5), (55, 7.5), (55, 12.5), (20, 12.5)], z=0.0)
+    cor_vis = cor_z0 & (vs >= v_cor_top_at_u[None, :] - 2.0) & (vs <= v_cor_bot_at_u[None, :] + 3.0)
+
+    # 3. Feeding zone visible floor (center doorway band + right strip along FED3 wall)
+    xs_fz = np.linspace(55.0, 70.0, 30)
+    fz_mid_top = project_3d_points(K, dist, rvec, tvec, np.column_stack([xs_fz, np.full(30, 12.5), np.zeros(30)]))
+    fz_mid_bot = project_3d_points(K, dist, rvec, tvec, np.column_stack([xs_fz, np.full(30, 7.5), np.zeros(30)]))
+    v_fz_mid_top = np.interp(np.arange(FRAME_W), fz_mid_top[:, 0], fz_mid_top[:, 1])
+    v_fz_mid_bot = np.interp(np.arange(FRAME_W), fz_mid_bot[:, 0], fz_mid_bot[:, 1])
+
+    fz_center = _fill_poly([(55, 7.5), (70, 7.5), (70, 12.5), (55, 12.5)], z=1.5)
+    fz_center &= (vs >= v_fz_mid_top[None, :] - 3.0) & (vs <= v_fz_mid_bot[None, :] + 3.0)
+
+    ys_fz = np.linspace(2.5, 17.5, 40)
+    fz_left_z35 = project_3d_points(K, dist, rvec, tvec, np.column_stack([np.full(40, 55.0), ys_fz, np.full(40, 35.0)]))
+    fz_right_z15 = project_3d_points(K, dist, rvec, tvec, np.column_stack([np.full(40, 70.0), ys_fz, np.full(40, 1.5)]))
+    u_fz_left_at_v = np.interp(np.arange(FRAME_H), fz_left_z35[::-1, 1], fz_left_z35[::-1, 0])
+    u_fz_right_at_v = np.interp(np.arange(FRAME_H), fz_right_z15[::-1, 1], fz_right_z15[::-1, 0])
+
+    fz_strip = _fill_poly([(55, 2.5), (70, 2.5), (70, 17.5), (55, 17.5)], z=3.0)
+    fz_strip &= (us >= u_fz_left_at_v[:, None] - 3.0) & (us <= u_fz_right_at_v[:, None] + 6.0)
+
+    fz_vis = (fz_center | fz_strip) & (~cor_vis)
+
+    valid_mask = ref_vis | cor_vis | fz_vis
+    zone_map = np.zeros((FRAME_H, FRAME_W), dtype=np.uint8)
+    zone_map[ref_vis] = 1
+    zone_map[cor_vis] = 2
+    zone_map[fz_vis] = 3
+
+    near_occ = np.zeros((FRAME_H, FRAME_W), dtype=np.uint8)
+    wx = lut_xy[:, :, 0]
+    wy = lut_xy[:, :, 1]
+    near_ref_r = valid_mask & (
+        (us >= u_ref_right_at_v[:, None] - 28.0) & (us <= 345.0 + shift_x) & (wx >= 10.5) & (wx <= 24.5)
+    )
+    near_fz_t = fz_vis & (wy >= 10.0) & (
+        (us <= u_fz_left_at_v[:, None] + 18.0) | (vs <= v_fz_mid_top[None, :] + 12.0)
+    )
+    near_fz_b = fz_vis & (wy <= 10.0) & (
+        (us <= u_fz_left_at_v[:, None] + 18.0) | (vs >= v_fz_mid_bot[None, :] - 12.0)
+    )
+    near_occ[near_ref_r] |= EDGE_REF_RIGHT
+    near_occ[near_fz_t] |= EDGE_FZ_TOP
+    near_occ[near_fz_b] |= EDGE_FZ_BOT
+
+    return valid_mask, zone_map, near_occ
+
+
+def estimate_camera_shift(bg_dark: np.ndarray, ref_bg: np.ndarray) -> Tuple[float, float, float]:
+    """Estimate (dx, dy, response) shift from canonical ref_bg to bg_dark via edge phase correlation."""
+    def _edge_mag(img: np.ndarray) -> np.ndarray:
+        blur = cv2.GaussianBlur(img.astype(np.float32), (3, 3), 0)
+        gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
+        mag = np.hypot(gx, gy)
+        mag -= mag.mean()
+        return mag
+
+    win = cv2.createHanningWindow((FRAME_W, FRAME_H), cv2.CV_32F)
+    e_ref = _edge_mag(ref_bg) * win
+    e_cur = _edge_mag(bg_dark) * win
+    (dx, dy), resp = cv2.phaseCorrelate(e_ref, e_cur)
+    return float(dx), float(dy), float(resp)
+
+
+def save_calibration_overlay(
+    bg_dark: np.ndarray,
+    cal: ArenaCalibration,
+    out_path: str,
+    title: str = "",
+) -> None:
+    """Save visual overlay of 3D arena wireframe and visible-floor mask on bg_dark."""
+    im = cv2.cvtColor(np.clip(bg_dark, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    cnts, _ = cv2.findContours(cal.valid_floor_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(im, cnts, -1, (255, 255, 255), 1, cv2.LINE_AA)
+
+    floor_poly = [
+        (0, 0), (20, 0), (20, 7.5), (55, 7.5), (55, 2.5), (70, 2.5),
+        (70, 17.5), (55, 17.5), (55, 12.5), (20, 12.5), (20, 20), (0, 20), (0, 0),
+    ]
+    for z, col in ((0.0, (0, 255, 0)), (1.5, (0, 255, 255)), (35.0, (0, 0, 255))):
+        for a, b in zip(floor_poly[:-1], floor_poly[1:]):
+            ts = np.linspace(0.0, 1.0, 20)[:, None]
+            p3 = (1.0 - ts) * np.array([a[0], a[1], z]) + ts * np.array([b[0], b[1], z])
+            uv = np.round(project_3d_points(cal.K, cal.dist, cal.rvec, cal.tvec, p3)).astype(np.int32)
+            cv2.polylines(im, [uv], False, col, 1, cv2.LINE_AA)
+
+    sx, sy = cal.shift_xy
+    short_t = title if len(title) <= 36 else ("..." + title[-33:])
+    hdr = f"{short_t} | shift=({sx:+.1f},{sy:+.1f})px | white=floor_mask" if short_t else f"shift=({sx:+.1f},{sy:+.1f})px"
+    cv2.putText(im, hdr, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 0), 1, cv2.LINE_AA)
+    cv2.imwrite(out_path, im)
+
+
+# =============================================================================
+# Video Discovery & Fast Illumination / Background Modeling
+# =============================================================================
+
+def _is_raw_video(p: Path) -> bool:
+    if not p.is_file():
+        return False
+    name = p.name
+    if name.startswith(".") or name.startswith("._"):
+        return False
+    if p.suffix.lower() not in VIDEO_EXTS:
+        return False
+    if "_tracked" in p.stem.lower():
+        return False
+    if any(part == "_tracking_cache" for part in p.parts):
+        return False
+    return True
+
+
+def discover_videos(inputs: Sequence[str]) -> List[Tuple[str, str]]:
+    """Expand files/folders into unique (stem_tag, abs_path) pairs, skipping *_tracked.* outputs."""
+    found: List[str] = []
+    seen = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        ap = str(rp)
+        if ap in seen or not _is_raw_video(rp):
+            return
+        seen.add(ap)
+        found.append(ap)
+
+    for raw in inputs:
+        p = Path(raw).expanduser()
+        if p.is_file():
+            _add(p)
+        elif p.is_dir():
+            direct = sorted(c for c in p.iterdir() if _is_raw_video(c))
+            if direct:
+                for c in direct:
+                    _add(c)
+            else:
+                for root, dirnames, filenames in os.walk(p):
+                    dirnames[:] = sorted(
+                        d for d in dirnames if not d.startswith(".") and d != "_tracking_cache"
+                    )
+                    for fname in sorted(filenames):
+                        _add(Path(root) / fname)
+        else:
+            raise FileNotFoundError(f"Input path does not exist: {raw}")
+
+    if not found:
+        raise FileNotFoundError(
+            f"No input videos ({', '.join(sorted(VIDEO_EXTS))}) found in: {list(inputs)}"
+        )
+
+    return [(os.path.splitext(os.path.basename(p))[0], p) for p in found]
+
+
+def classify_frame_light(
+    frame: np.ndarray,
+    fz_box: Tuple[int, int, int, int] = (50, 220, 760, 910),
+    top_box: Tuple[int, int, int, int] = (20, 75, 340, 480),
+    bot_box: Tuple[int, int, int, int] = (205, 275, 340, 480),
+) -> Tuple[bool, float, float, float]:
+    """Return (light_on, fz_mean, fz_rb, outside_mean) using fast C++ cv2.mean."""
+    y0, y1, x0, x1 = fz_box
+    b_m, g_m, r_m, _ = cv2.mean(frame[y0:y1, x0:x1])
+    fz_mean = (b_m + g_m + r_m) / 3.0
+    fz_rb = r_m - b_m
+
+    ty0, ty1, tx0, tx1 = top_box
+    by0, by1, bx0, bx1 = bot_box
+    tb, tg, tr, _ = cv2.mean(frame[ty0:ty1, tx0:tx1])
+    bb, bg_c, br, _ = cv2.mean(frame[by0:by1, bx0:bx1])
+    outside_mean = ((tb + tg + tr) + (bb + bg_c + br)) / 6.0
+
+    light_on = (fz_mean > 135.0) and (fz_rb > 15.0)
+    return light_on, fz_mean, fz_rb, outside_mean
+
+
+def build_p90_backgrounds(
+    video_path: str, tag: str, cache_dir: str
+) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    """Sample dark and light frames across video and return (bg_dark_f32, bg_light_f32, n_frames, fps)."""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video: {video_path}")
+
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or DEFAULT_FPS)
+    ret0, fr0 = cap.read()
+    if not ret0:
+        cap.release()
+        raise RuntimeError(f"Could not read first frame of {video_path}")
+    h, w = fr0.shape[:2]
+    if (w, h) != (FRAME_W, FRAME_H):
+        cap.release()
+        raise ValueError(
+            f"Video {os.path.basename(video_path)} has resolution {w}x{h}, "
+            f"expected {FRAME_W}x{FRAME_H}."
+        )
+
+    dark_indices: List[int] = []
+    light_indices: List[int] = []
+
+    # Pre-introduction empty frames (for short clips, sample initial 3 seconds too)
+    early_end = min(181, max(30, n_frames // 4))
+    for idx in range(0, early_end, max(5, early_end // 12)):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, fr = cap.read()
+        if ret:
+            l_on, _, _, out_m = classify_frame_light(fr)
+            if not l_on and out_m < 224.0:
+                dark_indices.append(idx)
+
+    # Full-video uniform samples (avoiding intro/outro hand interference when video is long)
+    margin = min(600, n_frames // 6)
+    step = max(30, (n_frames - 2 * margin) // 400) if n_frames > 2 * margin else max(5, n_frames // 60)
+    for idx in range(margin, max(margin + 1, n_frames - margin), step):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, fr = cap.read()
+        if not ret:
+            continue
+        l_on, _, _, out_m = classify_frame_light(fr)
+        if out_m >= 224.0:
+            continue
+        if l_on:
+            light_indices.append(idx)
+        else:
+            dark_indices.append(idx)
+
+    def _collect_p90(indices: List[int], max_samples: int) -> np.ndarray:
+        if len(indices) > max_samples:
+            sel = np.linspace(0, len(indices) - 1, max_samples, dtype=int)
+            indices = [indices[i] for i in sel]
+        stack = []
+        for idx in indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ret, fr = cap.read()
+            if ret:
+                stack.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+        if not stack:
+            return cv2.cvtColor(fr0, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        arr = np.stack(stack, axis=0)
+        return np.percentile(arr, 90, axis=0).astype(np.float32)
+
+    bg_dark = _collect_p90(dark_indices, max_samples=180)
+    bg_light = _collect_p90(light_indices, max_samples=120) if light_indices else bg_dark.copy()
+    cap.release()
+
+    cv2.imwrite(os.path.join(cache_dir, f"{tag}_bg_dark_p90.png"), np.clip(bg_dark, 0, 255).astype(np.uint8))
+    cv2.imwrite(os.path.join(cache_dir, f"{tag}_bg_light_p90.png"), np.clip(bg_light, 0, 255).astype(np.uint8))
+    return bg_dark, bg_light, n_frames, fps
+
+
+def _fast_quantile_u8(vals_u8: np.ndarray, q: float) -> float:
+    """Fast exact quantile for 1D uint8 array via 256-bin bincount (~0.03 ms)."""
+    n = vals_u8.size
+    if n == 0:
+        return 1.0
+    hist = np.bincount(vals_u8.ravel(), minlength=256)
+    cdf = np.cumsum(hist)
+    target = int(round(q * (n - 1)))
+    return float(np.searchsorted(cdf, target, side="left"))
+
+
+def _detect_interference_fast(
+    gray_u8: np.ndarray,
+    bg_u8: np.ndarray,
+    outside_mean: float,
+    interf_slices: Dict[str, List[Tuple[int, int, int, int]]],
+) -> bool:
+    """Detect whiteout flash or gloved hand/arm entering over arena walls using small ROI slices."""
+    if outside_mean > 226.0:
+        return True
+    for boxes in interf_slices.values():
+        changed = 0
+        total = 0
+        for y0, y1, x0, x1 in boxes:
+            ad = cv2.absdiff(gray_u8[y0:y1, x0:x1], bg_u8[y0:y1, x0:x1])
+            changed += int(cv2.countNonZero(cv2.compare(ad, 32, cv2.CMP_GT)))
+            total += (y1 - y0) * (x1 - x0)
+        if total > 0 and (changed / total) > 0.22:
+            return True
+    return False
+
+
+# =============================================================================
+# Pass 1: Fast Candidate Extraction & Auto-Detection of Introduction Frame
+# =============================================================================
+
+def extract_candidates(
+    video_path: str,
+    tag: str,
+    cache_dir: str,
+    ref_bg_path: Optional[str] = None,
+    auto_align: bool = True,
+) -> Tuple[str, ArenaCalibration]:
+    """Build backgrounds, auto-align camera if needed, and extract per-frame mouse candidates."""
+    t0 = time.time()
+    print(f"[{tag}] Building p90 dark/light backgrounds...")
+    bg_dark, bg_light, n_frames_hdr, fps = build_p90_backgrounds(video_path, tag, cache_dir)
+
+    shift_x, shift_y = 0.0, 0.0
+    if auto_align and ref_bg_path and os.path.exists(ref_bg_path):
+        ref_img = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
+        if ref_img is not None and ref_img.shape == (FRAME_H, FRAME_W):
+            dx, dy, resp = estimate_camera_shift(bg_dark, ref_img)
+            if resp >= 0.15 and abs(dx) <= 30.0 and abs(dy) <= 30.0:
+                if math.hypot(dx, dy) >= 0.75:
+                    shift_x, shift_y = dx, dy
+                    print(f"[{tag}] Auto-aligned camera shift: dx={dx:+.2f}px, dy={dy:+.2f}px (resp={resp:.2f})")
+                else:
+                    print(f"[{tag}] Camera aligned within {math.hypot(dx, dy):.2f}px (no shift needed, resp={resp:.2f})")
+            else:
+                print(
+                    f"[{tag}] WARNING: Auto-alignment skipped (dx={dx:+.1f}, dy={dy:+.1f}, resp={resp:.2f}). "
+                    f"Check {tag}_cal_overlay.png to verify camera position."
+                )
+
+    cal = calibrate_camera(shift_x=shift_x, shift_y=shift_y)
+    cal_overlay = os.path.join(cache_dir, f"{tag}_cal_overlay.png")
+    save_calibration_overlay(bg_dark, cal, cal_overlay, title=tag)
+
+    cap = cv2.VideoCapture(video_path)
+    y0, y1, x0, x1 = cal.floor_roi
+    roi_h, roi_w = y1 - y0, x1 - x0
+    roi_valid = cal.valid_floor_mask[y0:y1, x0:x1]
+    roi_zone = cal.zone_map[y0:y1, x0:x1]
+    roi_ref = roi_zone == 1
+    roi_cor = roi_zone == 2
+    roi_fz = roi_zone == 3
+
+    bg_dark_u8 = np.clip(np.rint(bg_dark), 0, 255).astype(np.uint8)
+    bg_light_u8 = np.clip(np.rint(bg_light), 0, 255).astype(np.uint8)
+
+    # Precompute zone gain reference values on backgrounds
+    ty0, ty1, tx0, tx1 = cal.table_top_roi
+    by0, by1, bx0, bx1 = cal.table_bot_roi
+    fy0, fy1, fx0, fx1 = cal.fz_gain_roi
+
+    bg_d_cor_ref = 0.5 * (
+        _fast_quantile_u8(bg_dark_u8[ty0:ty1, tx0:tx1], 0.5)
+        + _fast_quantile_u8(bg_dark_u8[by0:by1, bx0:bx1], 0.5)
+    )
+    bg_l_cor_ref = 0.5 * (
+        _fast_quantile_u8(bg_light_u8[ty0:ty1, tx0:tx1], 0.5)
+        + _fast_quantile_u8(bg_light_u8[by0:by1, bx0:bx1], 0.5)
+    )
+    bg_d_fz_ref = _fast_quantile_u8(bg_dark_u8[fy0:fy1, fx0:fx1], 0.5)
+    bg_l_fz_ref = _fast_quantile_u8(bg_light_u8[fy0:fy1, fx0:fx1], 0.5)
+    bg_d_ref_p85 = _fast_quantile_u8(bg_dark_u8[y0:y1, x0:x1][roi_ref], 0.85)
+    bg_l_ref_p85 = _fast_quantile_u8(bg_light_u8[y0:y1, x0:x1][roi_ref], 0.85)
+
+    bg_d_roi_f32 = bg_dark[y0:y1, x0:x1].astype(np.float32)
+    bg_l_roi_f32 = bg_light[y0:y1, x0:x1].astype(np.float32)
+
+    # Precompute int16 threshold maps (invalid floor pixels set to 30000 -> never trigger)
+    thresh_dark_i16 = np.full((roi_h, roi_w), 30000, dtype=np.int16)
+    thresh_dark_i16[roi_ref] = 24
+    thresh_dark_i16[roi_cor] = 30
+    thresh_dark_i16[roi_fz] = 24
+
+    thresh_light_i16 = np.full((roi_h, roi_w), 30000, dtype=np.int16)
+    thresh_light_i16[roi_ref] = 24
+    thresh_light_i16[roi_cor] = 35
+    thresh_light_i16[roi_fz] = 35
+
+    # Allocate compact candidate arrays
+    light_raw = np.zeros(n_frames_hdr, dtype=bool)
+    interf_raw = np.zeros(n_frames_hdr, dtype=bool)
+    cand_count = np.zeros(n_frames_hdr, dtype=np.uint8)
+    cand_xy = np.full((n_frames_hdr, K_MAX, 2), np.nan, dtype=np.float32)
+    cand_area = np.zeros((n_frames_hdr, K_MAX), dtype=np.float32)
+    cand_mass = np.zeros((n_frames_hdr, K_MAX), dtype=np.float32)
+    cand_maxdiff = np.zeros((n_frames_hdr, K_MAX), dtype=np.float32)
+    cand_zone = np.zeros((n_frames_hdr, K_MAX), dtype=np.uint8)
+    cand_near_occ = np.zeros((n_frames_hdr, K_MAX), dtype=np.uint8)
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    gain_map = np.ones((roi_h, roi_w), dtype=np.float32)
+    bg_scaled_i16: Optional[np.ndarray] = None
+    prev_l_on: Optional[bool] = None
+    last_gain_frame = -100
+
+    print(f"[{tag}] Scanning {n_frames_hdr} frames ({n_frames_hdr/fps/60:.2f} min)...")
+    fidx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if fidx >= len(light_raw):
+            # Handle rare AVI header frame-count undercounts cleanly
+            extra = max(1000, fidx // 10)
+            light_raw = np.resize(light_raw, fidx + extra)
+            interf_raw = np.resize(interf_raw, fidx + extra)
+            cand_count = np.resize(cand_count, fidx + extra)
+            cand_xy = np.pad(cand_xy, ((0, extra), (0, 0), (0, 0)), constant_values=np.nan)
+            cand_area = np.pad(cand_area, ((0, extra), (0, 0)))
+            cand_mass = np.pad(cand_mass, ((0, extra), (0, 0)))
+            cand_maxdiff = np.pad(cand_maxdiff, ((0, extra), (0, 0)))
+            cand_zone = np.pad(cand_zone, ((0, extra), (0, 0)))
+            cand_near_occ = np.pad(cand_near_occ, ((0, extra), (0, 0)))
+
+        l_on, _, _, out_m = classify_frame_light(
+            frame, cal.fz_light_roi, cal.table_top_roi, cal.table_bot_roi
+        )
+        light_raw[fidx] = l_on
+
+        gray_u8 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        bg_u8 = bg_light_u8 if l_on else bg_dark_u8
+        is_interf = _detect_interference_fast(gray_u8, bg_u8, out_m, cal.interf_slices)
+        interf_raw[fidx] = is_interf
+
+        if not is_interf:
+            gray_roi_u8 = cv2.GaussianBlur(gray_u8[y0:y1, x0:x1], (3, 3), 0)
+
+            # Refresh illumination drift gains every 10 frames or on lighting switch
+            if (prev_l_on != l_on) or (fidx - last_gain_frame >= 10) or (bg_scaled_i16 is None):
+                cur_cor_ref = 0.5 * (
+                    _fast_quantile_u8(gray_u8[ty0:ty1, tx0:tx1], 0.5)
+                    + _fast_quantile_u8(gray_u8[by0:by1, bx0:bx1], 0.5)
+                )
+                g_cor = float(
+                    np.clip(cur_cor_ref / max(1.0, bg_l_cor_ref if l_on else bg_d_cor_ref), 0.80, 1.20)
+                )
+
+                cur_fz_ref = _fast_quantile_u8(gray_u8[fy0:fy1, fx0:fx1], 0.5)
+                g_fz = float(
+                    np.clip(cur_fz_ref / max(1.0, bg_l_fz_ref if l_on else bg_d_fz_ref), 0.75, 1.25)
+                )
+
+                cur_ref_p85 = _fast_quantile_u8(gray_roi_u8[roi_ref], 0.85)
+                g_ref = float(
+                    np.clip(cur_ref_p85 / max(1.0, bg_l_ref_p85 if l_on else bg_d_ref_p85), 0.80, 1.20)
+                )
+
+                gain_map[roi_ref] = g_ref
+                gain_map[roi_cor] = g_cor
+                gain_map[roi_fz] = g_fz
+                bg_roi = bg_l_roi_f32 if l_on else bg_d_roi_f32
+                bg_scaled_i16 = np.rint(bg_roi * gain_map).astype(np.int16)
+                prev_l_on = l_on
+                last_gain_frame = fidx
+
+            diff_i16 = bg_scaled_i16 - gray_roi_u8.astype(np.int16)
+            thresh_i16 = thresh_light_i16 if l_on else thresh_dark_i16
+            fg = cv2.compare(diff_i16, thresh_i16, cv2.CMP_GT)
+            fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, k3)
+            fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, k3)
+
+            n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+            if n_lbl > 1:
+                blobs = []
+                for lbl in range(1, n_lbl):
+                    area = int(stats[lbl, cv2.CC_STAT_AREA])
+                    if area < 22 or area > 4500:
+                        continue
+                    bx0 = int(stats[lbl, cv2.CC_STAT_LEFT])
+                    by0 = int(stats[lbl, cv2.CC_STAT_TOP])
+                    bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+                    bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+
+                    sub_mask = labels[by0 : by0 + bh, bx0 : bx0 + bw] == lbl
+                    sub_diff = np.maximum(0.0, diff_i16[by0 : by0 + bh, bx0 : bx0 + bw].astype(np.float32))
+                    w = np.where(sub_mask, sub_diff, 0.0)
+                    mass = float(w.sum())
+                    if mass < 500.0:
+                        continue
+                    max_d = float(w.max())
+
+                    core_mask = cv2.morphologyEx(sub_mask.astype(np.uint8), cv2.MORPH_OPEN, k5) > 0
+                    if int(core_mask.sum()) >= 30:
+                        wc = np.where(core_mask, sub_diff, 0.0)
+                    else:
+                        wc = w
+                    wc_sum = float(wc.sum())
+                    if wc_sum <= 1e-3:
+                        wc = w
+                        wc_sum = mass
+
+                    yy, xx = np.mgrid[by0 : by0 + bh, bx0 : bx0 + bw]
+                    uc = float((xx * wc).sum() / wc_sum) + x0
+                    vc = float((yy * wc).sum() / wc_sum) + y0
+                    ui = int(np.clip(round(uc), 0, FRAME_W - 1))
+                    vi = int(np.clip(round(vc), 0, FRAME_H - 1))
+
+                    xw, yw = cal.lut_xy[vi, ui]
+                    xw_c, yw_c = clamp_to_hbox(float(xw), float(yw))
+                    z_id = int(cal.zone_map[vi, ui])
+                    if z_id == 0:
+                        z_id = 1 if xw_c < COR_X0 else (2 if xw_c <= COR_X1 else 3)
+
+                    sub_edge = cal.near_occ_map[y0 + by0 : y0 + by0 + bh, x0 + bx0 : x0 + bx0 + bw][sub_mask]
+                    edge_flags = int(np.bitwise_or.reduce(sub_edge)) if sub_edge.size else 0
+
+                    blobs.append((mass, xw_c, yw_c, float(area), max_d, z_id, edge_flags))
+
+                if blobs:
+                    blobs.sort(key=lambda b: b[0], reverse=True)
+                    keep = blobs[:K_MAX]
+                    cand_count[fidx] = len(keep)
+                    for k, (mass, xw_c, yw_c, area, max_d, z_id, eflag) in enumerate(keep):
+                        cand_xy[fidx, k, 0] = xw_c
+                        cand_xy[fidx, k, 1] = yw_c
+                        cand_area[fidx, k] = area
+                        cand_mass[fidx, k] = mass
+                        cand_maxdiff[fidx, k] = max_d
+                        cand_zone[fidx, k] = z_id
+                        cand_near_occ[fidx, k] = eflag
+
+        fidx += 1
+        if fidx % 50000 == 0:
+            el = time.time() - t0
+            print(f"  [{tag}] {fidx}/{n_frames_hdr} frames ({fidx/el:.0f} fps, elapsed {el:.1f}s)")
+
+    cap.release()
+    actual_n = fidx
+    light_raw = light_raw[:actual_n]
+    interf_raw = interf_raw[:actual_n]
+    cand_count = cand_count[:actual_n]
+    cand_xy = cand_xy[:actual_n]
+    cand_area = cand_area[:actual_n]
+    cand_mass = cand_mass[:actual_n]
+    cand_maxdiff = cand_maxdiff[:actual_n]
+    cand_zone = cand_zone[:actual_n]
+    cand_near_occ = cand_near_occ[:actual_n]
+
+    light_clean = medfilt(light_raw.astype(np.uint8), kernel_size=5).astype(bool) if actual_n >= 5 else light_raw
+    trans = np.where(np.diff(light_clean.astype(np.int8)) != 0)[0]
+    settling = np.zeros(actual_n, dtype=bool)
+    for tc in trans:
+        settling[max(0, int(tc) - 2) : min(actual_n, int(tc) + 4)] = True
+    cand_count[settling] = 0
+
+    interf_clean = _clean_interference(interf_raw | settling, light_clean)
+    cand_count[interf_clean] = 0
+    t_intro = _detect_intro_frame(interf_clean, cand_count, cand_xy, cand_area, cand_mass, cand_maxdiff)
+
+    out_npz = os.path.join(cache_dir, f"{tag}_detections.npz")
+    np.savez_compressed(
+        out_npz,
+        n_frames=np.int64(actual_n),
+        fps=np.float64(fps),
+        t_intro=np.int64(t_intro),
+        shift_xy=np.array([shift_x, shift_y], dtype=np.float64),
+        light_on=light_clean,
+        interference=interf_raw | settling,
+        cand_count=cand_count,
+        cand_xy=cand_xy,
+        cand_area=cand_area,
+        cand_mass=cand_mass,
+        cand_maxdiff=cand_maxdiff,
+        cand_zone=cand_zone,
+        cand_near_occ=cand_near_occ,
+    )
+    dt = max(1e-3, time.time() - t0)
+    print(
+        f"[{tag}] Pass 1 complete in {dt:.1f}s ({actual_n/dt:.0f} fps): "
+        f"frames={actual_n}, t_intro={t_intro} ({t_intro/fps:.2f}s), "
+        f"light_transitions={trans.tolist()}"
+    )
+    return out_npz, cal
+
+
+def _clean_interference(interf: np.ndarray, light_on: np.ndarray) -> np.ndarray:
+    """Bridge <=25-frame gaps and +/-3f pad real hand/head interference (not light settling)."""
+    n = len(interf)
+    trans = np.where(np.diff(light_on.astype(np.int8)) != 0)[0]
+    settling = np.zeros(n, dtype=bool)
+    for tc in trans:
+        settling[max(0, int(tc) - 2) : min(n, int(tc) + 4)] = True
+
+    real_inf = interf & (~settling)
+    idx_true = np.where(real_inf)[0]
+    if idx_true.size > 1:
+        for a, b in zip(idx_true[:-1], idx_true[1:]):
+            if 1 < (b - a) <= 26:
+                real_inf[a + 1 : b] = True
+
+    padded = real_inf.copy()
+    for shift in range(1, 4):
+        if n > shift:
+            padded[shift:] |= real_inf[:-shift]
+            padded[:-shift] |= real_inf[shift:]
+
+    return padded | settling
+
+
+def _detect_intro_frame(
+    interf: np.ndarray,
+    cand_count: np.ndarray,
+    cand_xy: np.ndarray,
+    cand_area: np.ndarray,
+    cand_mass: np.ndarray,
+    cand_maxdiff: Optional[np.ndarray] = None,
+) -> int:
+    """Locate earliest confirmed mouse appearance in refuge after hand/arm interference clears."""
+    n = len(interf)
+    start_t = min(60, max(0, n // 4))
+    win = min(30, max(10, n // 10))
+    for t in range(start_t, min(n - win - 2, 3600)):
+        if interf[t] or cand_count[t] == 0:
+            continue
+        best_k = -1
+        for k in range(int(cand_count[t])):
+            md_ok = True if cand_maxdiff is None else (cand_maxdiff[t, k] >= 65.0)
+            if cand_xy[t, k, 0] < 20.5 and cand_area[t, k] >= 400.0 and cand_mass[t, k] >= 30000.0 and md_ok:
+                best_k = k
+                break
+        if best_k < 0:
+            continue
+        if int(interf[t : t + win].sum()) > 2:
+            continue
+        p0 = (float(cand_xy[t, best_k, 0]), float(cand_xy[t, best_k, 1]))
+        hits = 0
+        for dt in range(1, win + 1):
+            for kk in range(int(cand_count[t + dt])):
+                pk = (float(cand_xy[t + dt, kk, 0]), float(cand_xy[t + dt, kk, 1]))
+                if hbox_geodesic_dist(p0, pk) <= 12.0 and cand_mass[t + dt, kk] >= 12000.0:
+                    hits += 1
+                    break
+        if hits >= int(0.65 * win):
+            return t
+
+    # Fallback: first valid solid mouse frame anywhere in arena (e.g. clipped test snippet)
+    for t in range(0, n):
+        if not interf[t] and cand_count[t] > 0 and cand_mass[t, 0] >= 15000.0:
+            return t
+    return 0
+
+
+# =============================================================================
+# Pass 2: Global Non-Teleporting Viterbi Tracker & Occlusion Reconstruction
+# =============================================================================
+
+def _can_enter_exit_occ(occ_state: int, x: float, y: float, near_occ: int) -> bool:
+    """Check whether position (x, y) is adjacent to the specified occlusion wall."""
+    if occ_state == ST_OCC_REF_RIGHT:
+        return (
+            (9.5 <= x <= 20.5)
+            or (20.0 <= x <= 24.5 and 6.5 <= y <= 13.5)
+            or bool(near_occ & EDGE_REF_RIGHT)
+        )
+    if occ_state == ST_OCC_FZ_TOP:
+        return (
+            (54.5 <= x <= 70.0 and y >= 10.0)
+            and (x <= 66.5 or y >= 11.5 or bool(near_occ & EDGE_FZ_TOP))
+        )
+    if occ_state == ST_OCC_FZ_BOT:
+        return (
+            (54.5 <= x <= 70.0 and y <= 10.0)
+            and (x <= 66.5 or y <= 8.5 or bool(near_occ & EDGE_FZ_BOT))
+        )
+    return True
+
+
+def _smoothstep(u: float) -> float:
+    u = min(max(u, 0.0), 1.0)
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _ease_polyline_pos(pts: List[Tuple[float, float]], frac: float) -> Tuple[float, float]:
+    """Evaluate position along polyline at smooth fraction frac in [0, 1]."""
+    if len(pts) == 1:
+        return pts[0]
+    lens = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:])]
+    total = sum(lens)
+    if total <= 1e-6:
+        return pts[0]
+    target = frac * total
+    acc = 0.0
+    for (a, b), seg_l in zip(zip(pts[:-1], pts[1:]), lens):
+        if acc + seg_l >= target or seg_l <= 1e-9:
+            u = (target - acc) / max(1e-9, seg_l)
+            return (a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]))
+        acc += seg_l
+    return pts[-1]
+
+
+def solve_trajectory(
+    det_npz: str,
+    tag: str,
+    video_path: str,
+    output_dir: str,
+    cache_dir: str,
+) -> pd.DataFrame:
+    """Decode globally optimal non-teleporting mouse trajectory and export CSV."""
+    t0 = time.time()
+    d = np.load(det_npz)
+    n_frames = int(d["n_frames"])
+    fps = float(d["fps"])
+    light_on = d["light_on"].astype(bool)
+    interf = _clean_interference(d["interference"].astype(bool), light_on)
+    cand_count = d["cand_count"].astype(np.int32)
+    cand_count[interf] = 0
+    cand_xy = d["cand_xy"].astype(np.float64)
+    cand_area = d["cand_area"].astype(np.float64)
+    cand_mass = d["cand_mass"].astype(np.float64)
+    cand_maxdiff = d["cand_maxdiff"].astype(np.float64)
+    cand_near_occ = d["cand_near_occ"].astype(np.uint8)
+
+    t_intro = _detect_intro_frame(interf, cand_count, cand_xy, cand_area, cand_mass, cand_maxdiff)
+    while t_intro < n_frames - 1 and (interf[t_intro] or cand_count[t_intro] == 0):
+        t_intro += 1
+
+    NEG_INF = -1e15
+    bp = np.full((n_frames, N_STATES), -1, dtype=np.int16)
+    prev_scores = np.full(N_STATES, NEG_INF, dtype=np.float64)
+
+    kc0 = int(cand_count[t_intro])
+    for k in range(kc0):
+        x, _ = cand_xy[t_intro, k]
+        r_bonus = 20.0 if x < 22.0 else -50.0
+        prev_scores[k] = math.log1p(cand_mass[t_intro, k]) + r_bonus
+    prev_scores[ST_OCC_REF_RIGHT] = -5.0
+
+    last_vis_pos = np.full((N_STATES, 2), np.nan, dtype=np.float64)
+    last_vis_t = np.full(N_STATES, t_intro, dtype=np.int32)
+    for k in range(kc0):
+        last_vis_pos[k] = cand_xy[t_intro, k]
+        last_vis_t[k] = t_intro
+    last_vis_pos[ST_OCC_REF_RIGHT] = (17.5, 10.0)
+    last_vis_t[ST_OCC_REF_RIGHT] = t_intro
+
+    MAX_STEP_CM = 4.0
+    LAMBDA_V = 0.65
+    OCC_STATES = (ST_OCC_REF_RIGHT, ST_OCC_FZ_TOP, ST_OCC_FZ_BOT)
+
+    print(f"[{tag}] Running global Viterbi decoding over {n_frames - t_intro} frames...")
+    for t in range(t_intro + 1, n_frames):
+        cur_scores = np.full(N_STATES, NEG_INF, dtype=np.float64)
+        cur_bp = np.full(N_STATES, -1, dtype=np.int16)
+        cur_vis_pos = np.full((N_STATES, 2), np.nan, dtype=np.float64)
+        cur_vis_t = np.full(N_STATES, t, dtype=np.int32)
+
+        kc = int(cand_count[t])
+        kp = int(cand_count[t - 1])
+        is_inf = bool(interf[t])
+
+        # 1. Visible candidates
+        if not is_inf:
+            for k in range(kc):
+                xk = float(cand_xy[t, k, 0])
+                yk = float(cand_xy[t, k, 1])
+                ak = float(cand_area[t, k])
+                mk = float(cand_mass[t, k])
+                mdk = float(cand_maxdiff[t, k])
+                ek = int(cand_near_occ[t, k])
+
+                if 110.0 <= ak <= 2600.0 and mdk >= 50.0:
+                    size_bonus = 6.0
+                elif (ak < 100.0 and mk < 4500.0 and ek == 0) or (mdk < 40.0 and ak < 300.0):
+                    size_bonus = -25.0
+                else:
+                    size_bonus = 1.5
+                emit = 2.0 * math.log1p(mk) + size_bonus
+
+                best_s = NEG_INF
+                best_p = -1
+
+                for j in range(kp):
+                    if prev_scores[j] <= NEG_INF * 0.5:
+                        continue
+                    dist = hbox_geodesic_dist((float(cand_xy[t - 1, j, 0]), float(cand_xy[t - 1, j, 1])), (xk, yk))
+                    if dist <= MAX_STEP_CM:
+                        sc = prev_scores[j] - LAMBDA_V * (dist * dist)
+                        if sc > best_s:
+                            best_s = sc
+                            best_p = j
+
+                for occ in OCC_STATES:
+                    if prev_scores[occ] <= NEG_INF * 0.5:
+                        continue
+                    if _can_enter_exit_occ(occ, xk, yk, ek):
+                        ax, ay = OCC_ANCHORS[occ]
+                        d_occ = hbox_geodesic_dist((ax, ay), (xk, yk))
+                        sc = prev_scores[occ] - 0.10 * d_occ
+                        if sc > best_s:
+                            best_s = sc
+                            best_p = occ
+
+                for o_st in (ST_OCC_INTERF, ST_OCC_BRIEF):
+                    if prev_scores[o_st] <= NEG_INF * 0.5:
+                        continue
+                    lx, ly = last_vis_pos[o_st]
+                    if not np.isnan(lx):
+                        dt = max(1, t - int(last_vis_t[o_st]))
+                        d_gap = hbox_geodesic_dist((lx, ly), (xk, yk))
+                        max_gap = (1.8 * dt + 2.0) if o_st == ST_OCC_INTERF else min(10.0, 1.4 * dt + 1.5)
+                        if d_gap <= max_gap:
+                            sc = prev_scores[o_st] - 0.15 * (d_gap * d_gap) / dt
+                            if sc > best_s:
+                                best_s = sc
+                                best_p = o_st
+
+                if best_p >= 0:
+                    cur_scores[k] = best_s + emit
+                    cur_bp[k] = best_p
+                    cur_vis_pos[k] = (xk, yk)
+                    cur_vis_t[k] = t
+
+        # 2. Physical wall occlusion states
+        for occ in OCC_STATES:
+            best_s = NEG_INF
+            best_p = -1
+            if prev_scores[occ] > NEG_INF * 0.5:
+                best_s = prev_scores[occ] - 0.25
+                best_p = occ
+            for j in range(kp):
+                if prev_scores[j] <= NEG_INF * 0.5:
+                    continue
+                xj, yj = float(cand_xy[t - 1, j, 0]), float(cand_xy[t - 1, j, 1])
+                ej = int(cand_near_occ[t - 1, j])
+                if _can_enter_exit_occ(occ, xj, yj, ej):
+                    sc = prev_scores[j] - 4.0
+                    if sc > best_s:
+                        best_s = sc
+                        best_p = j
+            if prev_scores[ST_OCC_INTERF] > NEG_INF * 0.5:
+                lx, ly = last_vis_pos[ST_OCC_INTERF]
+                if not np.isnan(lx) and _can_enter_exit_occ(occ, lx, ly, 0):
+                    sc = prev_scores[ST_OCC_INTERF] - 6.0
+                    if sc > best_s:
+                        best_s = sc
+                        best_p = ST_OCC_INTERF
+            if best_p >= 0:
+                cur_scores[occ] = best_s
+                cur_bp[occ] = best_p
+                cur_vis_pos[occ] = OCC_ANCHORS[occ]
+                cur_vis_t[occ] = t
+
+        # 3. Experimenter / settling interference
+        if is_inf:
+            best_s = NEG_INF
+            best_p = -1
+            for s_prev in range(N_STATES):
+                if prev_scores[s_prev] <= NEG_INF * 0.5:
+                    continue
+                sc = prev_scores[s_prev] - (0.0 if s_prev == ST_OCC_INTERF else 1.0)
+                if sc > best_s:
+                    best_s = sc
+                    best_p = s_prev
+            if best_p >= 0:
+                cur_scores[ST_OCC_INTERF] = best_s
+                cur_bp[ST_OCC_INTERF] = best_p
+                cur_vis_pos[ST_OCC_INTERF] = last_vis_pos[best_p]
+                cur_vis_t[ST_OCC_INTERF] = last_vis_t[best_p]
+
+        # 4. Brief open-floor occlusion safety valve
+        best_s = NEG_INF
+        best_p = -1
+        for s_prev in range(kp):
+            if prev_scores[s_prev] <= NEG_INF * 0.5:
+                continue
+            sc = prev_scores[s_prev] - 14.0
+            if sc > best_s:
+                best_s = sc
+                best_p = s_prev
+        if prev_scores[ST_OCC_BRIEF] > NEG_INF * 0.5:
+            dt_b = t - int(last_vis_t[ST_OCC_BRIEF])
+            pen = 4.0 if dt_b <= 15 else 30.0
+            sc = prev_scores[ST_OCC_BRIEF] - pen
+            if sc > best_s:
+                best_s = sc
+                best_p = ST_OCC_BRIEF
+        if prev_scores[ST_OCC_INTERF] > NEG_INF * 0.5 and not is_inf:
+            sc = prev_scores[ST_OCC_INTERF] - 6.0
+            if sc > best_s:
+                best_s = sc
+                best_p = ST_OCC_INTERF
+        if best_p >= 0:
+            cur_scores[ST_OCC_BRIEF] = best_s
+            cur_bp[ST_OCC_BRIEF] = best_p
+            cur_vis_pos[ST_OCC_BRIEF] = last_vis_pos[best_p]
+            cur_vis_t[ST_OCC_BRIEF] = last_vis_t[best_p]
+
+        bp[t] = cur_bp
+        prev_scores = cur_scores
+        last_vis_pos = cur_vis_pos
+        last_vis_t = cur_vis_t
+
+    states = np.full(n_frames, -1, dtype=np.int16)
+    best_last = int(np.argmax(prev_scores))
+    states[n_frames - 1] = best_last
+    for t in range(n_frames - 1, t_intro, -1):
+        p_st = int(bp[t, states[t]])
+        if p_st < 0:
+            raise RuntimeError(f"[{tag}] Viterbi backtrace dead-ended at frame {t}!")
+        states[t - 1] = p_st
+
+    x_cm = np.full(n_frames, np.nan, dtype=np.float64)
+    y_cm = np.full(n_frames, np.nan, dtype=np.float64)
+    track_state = np.full(n_frames, "not_present", dtype=object)
+
+    for t in range(t_intro, n_frames):
+        st = int(states[t])
+        if 0 <= st < K_MAX:
+            xv, yv = float(cand_xy[t, st, 0]), float(cand_xy[t, st, 1])
+            av = float(cand_area[t, st])
+            ev = int(cand_near_occ[t, st])
+            if av < 140.0 and ev != 0:
+                nudge = 1.2 * (1.0 - av / 140.0)
+                if ev & EDGE_REF_RIGHT:
+                    dx = 17.5 - xv
+                    if abs(dx) > 0.2:
+                        xv += math.copysign(min(nudge, abs(dx)), dx)
+                elif ev & EDGE_FZ_TOP:
+                    xv += -0.6 * nudge if xv > 60.5 else 0.0
+                    yv += 0.8 * nudge if yv < 15.0 else 0.0
+                elif ev & EDGE_FZ_BOT:
+                    xv += -0.6 * nudge if xv > 60.5 else 0.0
+                    yv -= 0.8 * nudge if yv > 5.0 else 0.0
+            xv, yv = clamp_to_hbox(xv, yv)
+            x_cm[t] = xv
+            y_cm[t] = yv
+            track_state[t] = "visible"
+        else:
+            track_state[t] = "occluded"
+
+    _reconstruct_occlusions(t_intro, n_frames, fps, states, x_cm, y_cm)
+
+    seg_x = x_cm[t_intro:].copy()
+    seg_y = y_cm[t_intro:].copy()
+    if len(seg_x) >= 15:
+        seg_x = savgol_filter(seg_x, window_length=9, polyorder=2, mode="interp")
+        seg_y = savgol_filter(seg_y, window_length=9, polyorder=2, mode="interp")
+        for i in range(len(seg_x)):
+            cx, cy = clamp_to_hbox(float(seg_x[i]), float(seg_y[i]))
+            x_cm[t_intro + i] = cx
+            y_cm[t_intro + i] = cy
+
+    zones = np.full(n_frames, "not_present", dtype=object)
+    for t in range(t_intro, n_frames):
+        zones[t] = zone_from_xy(float(x_cm[t]))
+
+    steps_cm = np.zeros(n_frames, dtype=np.float64)
+    for t in range(t_intro + 1, n_frames):
+        steps_cm[t] = hbox_geodesic_dist((float(x_cm[t - 1]), float(y_cm[t - 1])), (float(x_cm[t]), float(y_cm[t])))
+    active_steps = steps_cm[t_intro + 1 :]
+    max_step = float(active_steps.max()) if active_steps.size else 0.0
+    p999_speed = float(np.percentile(active_steps, 99.9) * fps) if active_steps.size else 0.0
+    n_jumps = int((active_steps > 3.5).sum())
+
+    trans = np.where(np.diff(light_on.astype(np.int8)) != 0)[0]
+    print(f"[{tag}] === Trajectory Audit ({time.time() - t0:.1f}s) ===")
+    print(f"  t_intro = frame {t_intro} ({t_intro / fps:.2f} s)")
+    print(f"  Light transitions (frames): {trans.tolist()}")
+    for i in range(0, len(trans), 2):
+        s_on = int(trans[i]) + 1
+        s_off = int(trans[i + 1]) if i + 1 < len(trans) else n_frames - 1
+        print(f"    Light block {i // 2 + 1}: f={s_on}..{s_off} ({(s_off - s_on + 1) / fps / 60:.2f} min)")
+    n_vis = int((track_state == "visible").sum())
+    n_occ = int((track_state == "occluded").sum())
+    print(
+        f"  States: not_present={t_intro} ({100*t_intro/n_frames:.2f}%), "
+        f"visible={n_vis} ({100*n_vis/n_frames:.2f}%), "
+        f"occluded={n_occ} ({100*n_occ/n_frames:.2f}%)"
+    )
+    print(
+        f"  Speed/Bounds: max_step={max_step:.3f} cm/frame ({max_step*fps:.1f} cm/s), "
+        f"p99.9_speed={p999_speed:.1f} cm/s, jumps>3.5cm={n_jumps}, "
+        f"x=[{np.nanmin(x_cm):.2f}, {np.nanmax(x_cm):.2f}], y=[{np.nanmin(y_cm):.2f}, {np.nanmax(y_cm):.2f}]"
+    )
+    for z in ("refuge", "corridor", "feeding_zone"):
+        m_z = zones == z
+        m_d = m_z & (~light_on)
+        m_l = m_z & light_on
+        print(
+            f"  Zone {z:12s}: total={100*m_z.mean():.1f}% | "
+            f"dark={100*m_d.sum()/max(1,(~light_on).sum()):.1f}% | "
+            f"light={100*m_l.sum()/max(1,light_on.sum()):.1f}%"
+        )
+
+    df = pd.DataFrame(
+        {
+            "frame": np.arange(n_frames, dtype=np.int64),
+            "time_s": np.round(np.arange(n_frames, dtype=np.float64) / fps, 4),
+            "x_cm": np.round(x_cm, 2),
+            "y_cm": np.round(y_cm, 2),
+            "visible_light": np.where(light_on, "ON", "OFF"),
+            "zone": zones,
+            "tracking_state": track_state,
+        }
+    )
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(output_dir, f"{tag}_tracked.csv")
+    df.to_csv(csv_path, index=False)
+    print(f"[{tag}] Saved CSV: {csv_path}")
+
+    spot_path = os.path.join(cache_dir, f"{tag}_spotcheck.png")
+    _make_spotcheck_montage(video_path, df, steps_cm, t_intro, fps, spot_path, tag)
+    print(f"[{tag}] Saved spotcheck montage: {spot_path}")
+    return df
+
+
+def _reconstruct_occlusions(
+    t_intro: int,
+    n_frames: int,
+    fps: float,
+    states: np.ndarray,
+    x_cm: np.ndarray,
+    y_cm: np.ndarray,
+) -> None:
+    """Fill every occluded bout in-place with physically plausible, arena-aware paths."""
+    t = t_intro
+    while t < n_frames:
+        if states[t] < K_MAX:
+            t += 1
+            continue
+        t_start = t
+        while t < n_frames and states[t] >= K_MAX:
+            t += 1
+        t_end = t - 1
+
+        has_in = (t_start > t_intro) and (not np.isnan(x_cm[t_start - 1]))
+        has_out = (t_end + 1 < n_frames) and (not np.isnan(x_cm[t_end + 1]))
+        p_in = (float(x_cm[t_start - 1]), float(y_cm[t_start - 1])) if has_in else (17.5, 10.0)
+        p_out = (float(x_cm[t_end + 1]), float(y_cm[t_end + 1])) if has_out else p_in
+
+        bout_states = states[t_start : t_end + 1]
+        vals, counts = np.unique(bout_states, return_counts=True)
+        dom_st = int(vals[np.argmax(counts)])
+        L = t_end - t_start + 1
+
+        if dom_st == ST_OCC_REF_RIGHT:
+            x_occ = 17.5
+            pts: List[Tuple[float, float]] = [p_in]
+            if p_in[0] < 20.0 and p_out[0] >= 20.0:
+                pts.extend([(x_occ, min(max(p_in[1], 1.0), 19.0)), (x_occ, 10.0), (20.0, 10.0)])
+            elif p_in[0] >= 20.0 and p_out[0] < 20.0:
+                pts.extend([(20.0, 10.0), (x_occ, 10.0), (x_occ, min(max(p_out[1], 1.0), 19.0))])
+            elif p_in[0] < 20.0 and p_out[0] < 20.0:
+                ym = 0.5 * (p_in[1] + p_out[1])
+                pts.extend([(x_occ, p_in[1]), (x_occ, ym), (x_occ, p_out[1])])
+            pts.append(p_out)
+            _fill_bout_with_dwell(x_cm, y_cm, t_start, t_end, pts, fps, anchor=(x_occ, 0.5 * (p_in[1] + p_out[1])))
+
+        elif dom_st in (ST_OCC_FZ_TOP, ST_OCC_FZ_BOT):
+            x_occ = 60.5
+            y_lo, y_hi = (12.8, 17.0) if dom_st == ST_OCC_FZ_TOP else (3.0, 7.2)
+            y_anchor = 15.0 if dom_st == ST_OCC_FZ_TOP else 5.0
+            y1c = min(max(p_in[1], y_lo), y_hi)
+            y2c = min(max(p_out[1], y_lo), y_hi)
+            pts = [p_in, (x_occ, y1c), (x_occ, y_anchor), (x_occ, y2c), p_out]
+            _fill_bout_with_dwell(x_cm, y_cm, t_start, t_end, pts, fps, anchor=(x_occ, y_anchor))
+
+        else:
+            pts = hbox_geodesic_waypoints(p_in, p_out)
+            for k_idx in range(L):
+                frac = _smoothstep((k_idx + 1) / (L + 1))
+                px, py = _ease_polyline_pos(pts, frac)
+                x_cm[t_start + k_idx], y_cm[t_start + k_idx] = clamp_to_hbox(px, py)
+
+
+def _fill_bout_with_dwell(
+    x_cm: np.ndarray,
+    y_cm: np.ndarray,
+    t_start: int,
+    t_end: int,
+    pts: List[Tuple[float, float]],
+    fps: float,
+    anchor: Tuple[float, float],
+) -> None:
+    """Ease into occluded anchor over <=1s, dwell smoothly, ease out over <=1s."""
+    L = t_end - t_start + 1
+    trans_n = int(round(1.0 * fps))
+    if L <= 2 * trans_n + 2:
+        for k_idx in range(L):
+            frac = _smoothstep((k_idx + 1) / (L + 1))
+            px, py = _ease_polyline_pos(pts, frac)
+            x_cm[t_start + k_idx], y_cm[t_start + k_idx] = clamp_to_hbox(px, py)
+        return
+
+    in_pts = hbox_geodesic_waypoints(pts[0], anchor)
+    out_pts = hbox_geodesic_waypoints(anchor, pts[-1])
+    for k_idx in range(L):
+        if k_idx < trans_n:
+            frac = _smoothstep((k_idx + 1) / (trans_n + 1))
+            px, py = _ease_polyline_pos(in_pts, frac)
+        elif k_idx >= L - trans_n:
+            rem = k_idx - (L - trans_n)
+            frac = _smoothstep((rem + 1) / (trans_n + 1))
+            px, py = _ease_polyline_pos(out_pts, frac)
+        else:
+            px, py = anchor
+        x_cm[t_start + k_idx], y_cm[t_start + k_idx] = clamp_to_hbox(px, py)
+
+
+# =============================================================================
+# Pass 3: Schematic Pre-Rendering & Dual-Panel Video Output
+# =============================================================================
+
+@dataclass
+class SchematicRenderer:
+    """Pre-rendered H-Box schematic background + per-frame trail/dot painter."""
+
+    base_dark: np.ndarray
+    base_light: np.ndarray
+    px_per_cm: float = 12.0
+    x_origin_px: int = 90
+    y_bottom_px: int = 276
+    panel_h: int = 312
+    hud_h: int = 28
+
+    def cm_to_px(self, x_cm: float, y_cm: float) -> Tuple[int, int]:
+        px = int(round(self.x_origin_px + x_cm * self.px_per_cm))
+        py = int(round(self.y_bottom_px - y_cm * self.px_per_cm))
+        return px, py
+
+    def cm_arr_to_px(self, x_arr: np.ndarray, y_arr: np.ndarray) -> np.ndarray:
+        px = np.round(self.x_origin_px + x_arr * self.px_per_cm).astype(np.int32)
+        py = np.round(self.y_bottom_px - y_arr * self.px_per_cm).astype(np.int32)
+        return np.stack([px, py], axis=1)
+
+
+def create_schematic_renderer() -> SchematicRenderer:
+    """Pre-render crisp anti-aliased Dark and Light H-Box schematic panels."""
+    r = SchematicRenderer(
+        base_dark=np.zeros((312, FRAME_W, 3), dtype=np.uint8),
+        base_light=np.zeros((312, FRAME_W, 3), dtype=np.uint8),
+    )
+
+    def _build_base(light_on: bool) -> np.ndarray:
+        canvas = np.full((r.panel_h, FRAME_W, 3), (24, 26, 30), dtype=np.uint8)
+
+        ref_tl = r.cm_to_px(0.0, 20.0)
+        ref_br = r.cm_to_px(20.0, 0.0)
+        cv2.rectangle(canvas, ref_tl, ref_br, (50, 52, 58), -1)
+
+        cor_tl = r.cm_to_px(20.0, 12.5)
+        cor_br = r.cm_to_px(55.0, 7.5)
+        lit_col = (175, 240, 255) if light_on else (208, 212, 218)
+        cv2.rectangle(canvas, cor_tl, cor_br, lit_col, -1)
+
+        fz_tl = r.cm_to_px(55.0, 17.5)
+        fz_br = r.cm_to_px(70.0, 2.5)
+        cv2.rectangle(canvas, fz_tl, fz_br, lit_col, -1)
+
+        grid_ref = (72, 75, 82)
+        grid_lit = (150, 205, 220) if light_on else (182, 186, 192)
+        for gx in range(5, 70, 5):
+            if gx < 20:
+                y0, y1, gcol = 0.0, 20.0, grid_ref
+            elif gx == 20:
+                continue
+            elif gx < 55:
+                y0, y1, gcol = 7.5, 12.5, grid_lit
+            elif gx == 55:
+                continue
+            else:
+                y0, y1, gcol = 2.5, 17.5, grid_lit
+            cv2.line(canvas, r.cm_to_px(gx, y0), r.cm_to_px(gx, y1), gcol, 1)
+        for gy in (5.0, 10.0, 15.0):
+            cv2.line(canvas, r.cm_to_px(0.0, gy), r.cm_to_px(20.0, gy), grid_ref, 1)
+            cv2.line(canvas, r.cm_to_px(55.0, gy), r.cm_to_px(70.0, gy), grid_lit, 1)
+        cv2.line(canvas, r.cm_to_px(20.0, 10.0), r.cm_to_px(55.0, 10.0), grid_lit, 1)
+
+        poly_cm = [
+            (0.0, 0.0), (20.0, 0.0), (20.0, 7.5), (55.0, 7.5), (55.0, 2.5), (70.0, 2.5),
+            (70.0, 17.5), (55.0, 17.5), (55.0, 12.5), (20.0, 12.5), (20.0, 20.0), (0.0, 20.0),
+        ]
+        poly_px = np.array([r.cm_to_px(x, y) for x, y in poly_cm], dtype=np.int32)
+        cv2.polylines(canvas, [poly_px], True, (235, 238, 242), 2, cv2.LINE_AA)
+
+        for xd in (20.0, 55.0):
+            for yy in np.linspace(7.7, 12.1, 4):
+                cv2.line(canvas, r.cm_to_px(xd, yy), r.cm_to_px(xd, yy + 0.6), (110, 115, 125), 1)
+
+        fed_tl = r.cm_to_px(70.0, 14.5)
+        fed_br = r.cm_to_px(74.2, 5.5)
+        cv2.rectangle(canvas, fed_tl, fed_br, (88, 92, 100), -1)
+        cv2.rectangle(canvas, fed_tl, fed_br, (220, 224, 230), 1, cv2.LINE_AA)
+        for yp, col in ((13.0, (255, 190, 90)), (10.0, (120, 230, 140)), (7.0, (255, 190, 90))):
+            cv2.circle(canvas, r.cm_to_px(70.0, yp), 4, col, -1, cv2.LINE_AA)
+        cv2.putText(
+            canvas, "FED3", (fed_tl[0] + 6, r.cm_to_px(70.0, 9.5)[1] + 4),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (240, 240, 240), 1, cv2.LINE_AA,
+        )
+
+        cv2.putText(
+            canvas, "Refuge (20x20 cm)", (r.cm_to_px(2.5, 20.0)[0], 23),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 215, 220), 1, cv2.LINE_AA,
+        )
+        cv2.putText(
+            canvas, "Corridor (35x5 cm)", (r.cm_to_px(30.5, 20.0)[0], 23),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.46, (210, 215, 220), 1, cv2.LINE_AA,
+        )
+        fz_hdr = "Feeding Zone (15x15 cm) [LIGHT ON]" if light_on else "Feeding Zone (15x15 cm)"
+        hdr_col = (120, 240, 255) if light_on else (210, 215, 220)
+        cv2.putText(
+            canvas, fz_hdr, (r.cm_to_px(51.0, 20.0)[0], 23),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.46, hdr_col, 1, cv2.LINE_AA,
+        )
+
+        for xv in (0.0, 20.0, 55.0, 70.0):
+            px_x, _ = r.cm_to_px(xv, 0.0)
+            cv2.line(canvas, (px_x, r.y_bottom_px + 2), (px_x, r.y_bottom_px + 7), (170, 175, 180), 1)
+            lbl = f"{int(xv)}" if xv > 0 else "0 cm"
+            cv2.putText(
+                canvas, lbl, (px_x - 8, r.y_bottom_px + 22),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (190, 195, 200), 1, cv2.LINE_AA,
+            )
+        for yv in (0.0, 10.0, 20.0):
+            _, px_y = r.cm_to_px(0.0, yv)
+            cv2.line(canvas, (r.x_origin_px - 6, px_y), (r.x_origin_px - 1, px_y), (170, 175, 180), 1)
+            cv2.putText(
+                canvas, f"{int(yv)}", (r.x_origin_px - 30, px_y + 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (190, 195, 200), 1, cv2.LINE_AA,
+            )
+        ox, oy = r.cm_to_px(0.0, 0.0)
+        cv2.circle(canvas, (ox, oy), 4, (0, 200, 255), -1, cv2.LINE_AA)
+        cv2.putText(
+            canvas, "(0,0)", (ox - 48, oy + 20),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 200, 255), 1, cv2.LINE_AA,
+        )
+
+        return canvas
+
+    r.base_dark = _build_base(light_on=False)
+    r.base_light = _build_base(light_on=True)
+    return r
+
+
+def compose_dual_frame(
+    orig_frame: np.ndarray,
+    renderer: SchematicRenderer,
+    frame_idx: int,
+    fps: float,
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    light_arr: np.ndarray,
+    state_arr: np.ndarray,
+    px_pts: np.ndarray,
+    t_intro: int = 0,
+    trail_frames: int = 90,
+    out_buf: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Compose 1000x640 dual-panel frame (top original, middle HUD, bottom schematic)."""
+    if out_buf is None:
+        out = np.empty((FRAME_H + renderer.hud_h + renderer.panel_h, FRAME_W, 3), dtype=np.uint8)
+    else:
+        out = out_buf
+    out[:FRAME_H] = orig_frame
+
+    hud = out[FRAME_H : FRAME_H + renderer.hud_h]
+    hud[:] = (18, 20, 24)
+    l_on = bool(light_arr[frame_idx])
+    st = str(state_arr[frame_idx])
+    sec = frame_idx / fps
+    hh = int(sec // 3600)
+    mm = int((sec % 3600) // 60)
+    ss = sec % 60.0
+
+    if st == "not_present":
+        pos_str = "Pos: (--.-, --.-) cm"
+        st_str = "Not Present"
+    else:
+        pos_str = f"Pos: ({x_arr[frame_idx]:5.1f}, {y_arr[frame_idx]:4.1f}) cm"
+        st_str = "Visible" if st == "visible" else "Occluded (Inferred)"
+
+    light_str = "ON " if l_on else "OFF"
+    hud_txt = (
+        f"Time: {hh:02d}:{mm:02d}:{ss:04.1f}  |  Frame: {frame_idx:06d}  |  "
+        f"{pos_str}  |  Light: {light_str}  |  State: {st_str}"
+    )
+    cv2.putText(hud, hud_txt, (18, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (230, 235, 240), 1, cv2.LINE_AA)
+    badge_col = (0, 235, 255) if l_on else (80, 84, 92)
+    cv2.circle(hud, (FRAME_W - 24, 14), 7, badge_col, -1, cv2.LINE_AA)
+
+    panel = out[FRAME_H + renderer.hud_h :]
+    panel[:] = renderer.base_light if l_on else renderer.base_dark
+
+    if st != "not_present":
+        t0 = max(t_intro, frame_idx - trail_frames)
+        if frame_idx - t0 >= 1:
+            pts = px_pts[t0 : frame_idx + 1]
+            n_seg = 12
+            m = len(pts)
+            for s in range(n_seg):
+                i0 = (s * (m - 1)) // n_seg
+                i1 = ((s + 1) * (m - 1)) // n_seg
+                if i1 <= i0:
+                    continue
+                alpha = (s + 1) / n_seg
+                b = int(round(10 + 30 * alpha))
+                g = int(round(90 + 165 * alpha))
+                r_c = int(round(10 + 50 * alpha))
+                th = 1 + int(round(2.5 * alpha))
+                cv2.polylines(panel, [pts[i0 : i1 + 1]], False, (b, g, r_c), th, cv2.LINE_AA)
+
+        cx, cy = int(px_pts[frame_idx, 0]), int(px_pts[frame_idx, 1])
+        if st == "occluded":
+            cv2.circle(panel, (cx, cy), 10, (180, 255, 160), 1, cv2.LINE_AA)
+        cv2.circle(panel, (cx, cy), 7, (40, 255, 60), -1, cv2.LINE_AA)
+        cv2.circle(panel, (cx, cy), 7, (0, 80, 0), 1, cv2.LINE_AA)
+
+    return out
+
+
+def _make_spotcheck_montage(
+    video_path: str,
+    df: pd.DataFrame,
+    steps_cm: np.ndarray,
+    t_intro: int,
+    fps: float,
+    out_path: str,
+    tag: str,
+) -> None:
+    """Render up to 16 diverse frames in full dual-panel layout for quick visual QC."""
+    n = len(df)
+    x_arr = df["x_cm"].to_numpy(dtype=np.float64)
+    y_arr = df["y_cm"].to_numpy(dtype=np.float64)
+    light_arr = (df["visible_light"] == "ON").to_numpy()
+    state_arr = df["tracking_state"].to_numpy()
+    zone_arr = df["zone"].to_numpy()
+
+    renderer = create_schematic_renderer()
+    valid = state_arr != "not_present"
+    px_pts = np.zeros((n, 2), dtype=np.int32)
+    px_pts[valid] = renderer.cm_arr_to_px(x_arr[valid], y_arr[valid])
+
+    picks: List[Tuple[str, int]] = []
+    if t_intro > 0:
+        picks.append(("pre_intro", max(0, t_intro - 30)))
+    picks.append(("post_intro", min(n - 1, t_intro + 30)))
+
+    def _pick_first(label: str, cond: np.ndarray, offset: int = 0) -> None:
+        idxs = np.where(cond)[0]
+        if idxs.size > 0:
+            idx = int(idxs[min(offset, idxs.size - 1)])
+            picks.append((label, idx))
+
+    _pick_first("refuge_left", (zone_arr == "refuge") & (state_arr == "visible") & (x_arr < 7.0), 50)
+    _pick_first("refuge_occ", (zone_arr == "refuge") & (state_arr == "occluded"), 30)
+    _pick_first("doorway", (state_arr == "visible") & (x_arr >= 18.0) & (x_arr <= 23.0), 10)
+    _pick_first("cor_dark", (zone_arr == "corridor") & (~light_arr) & (state_arr == "visible"), 100)
+    _pick_first("cor_light", (zone_arr == "corridor") & light_arr & (state_arr == "visible"), 100)
+    _pick_first("fz_dark_vis", (zone_arr == "feeding_zone") & (~light_arr) & (state_arr == "visible"), 100)
+    _pick_first("fz_light_vis", (zone_arr == "feeding_zone") & light_arr & (state_arr == "visible"), 100)
+    _pick_first("fz_occ", (zone_arr == "feeding_zone") & (state_arr == "occluded"), 30)
+
+    trans = np.where(np.diff(light_arr.astype(np.int8)) != 0)[0]
+    if trans.size >= 1:
+        picks.append(("light_on_edge", int(trans[0]) + 2))
+    if trans.size >= 2:
+        picks.append(("light_off_edge", int(trans[1]) + 2))
+
+    picks.append(("late_85pct", int(n * 0.85)))
+    picks.append(("near_end", max(0, n - min(900, max(1, n // 10)))))
+    picks.append(("max_speed", int(np.argmax(steps_cm))))
+
+    seen = set()
+    final_picks = []
+    for lbl, idx in picks:
+        if idx not in seen:
+            seen.add(idx)
+            final_picks.append((lbl, idx))
+
+    cap = cv2.VideoCapture(video_path)
+    tiles = []
+    for lbl, idx in final_picks[:16]:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, fr = cap.read()
+        if not ret:
+            continue
+        comp = compose_dual_frame(fr, renderer, idx, fps, x_arr, y_arr, light_arr, state_arr, px_pts, t_intro=t_intro)
+        cv2.putText(comp, lbl, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 255), 2)
+        tiles.append(cv2.resize(comp, (500, 320), interpolation=cv2.INTER_AREA))
+    cap.release()
+
+    if not tiles:
+        return
+    if len(tiles) == 1:
+        cv2.imwrite(out_path, tiles[0])
+        return
+    while len(tiles) % 2 != 0:
+        tiles.append(np.zeros_like(tiles[0]))
+    rows = [np.hstack([tiles[i], tiles[i + 1]]) for i in range(0, len(tiles), 2)]
+    cv2.imwrite(out_path, np.vstack(rows))
+
+
+def render_video(video_path: str, tag: str, output_dir: str) -> str:
+    """Render full dual-panel tracked MP4 movie for a video."""
+    t0 = time.time()
+    csv_path = os.path.join(output_dir, f"{tag}_tracked.csv")
+    out_mp4 = os.path.join(output_dir, f"{tag}_tracked.mp4")
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"Missing CSV for rendering: {csv_path}")
+
+    df = pd.read_csv(csv_path)
+    n_csv = len(df)
+    x_arr = df["x_cm"].to_numpy(dtype=np.float64)
+    y_arr = df["y_cm"].to_numpy(dtype=np.float64)
+    light_arr = (df["visible_light"] == "ON").to_numpy()
+    state_arr = df["tracking_state"].to_numpy()
+
+    renderer = create_schematic_renderer()
+    valid = state_arr != "not_present"
+    valid_idxs = np.where(valid)[0]
+    t_intro = int(valid_idxs[0]) if valid_idxs.size > 0 else n_csv
+    px_pts = np.zeros((n_csv, 2), dtype=np.int32)
+    px_pts[valid] = renderer.cm_arr_to_px(x_arr[valid], y_arr[valid])
+
+    cap = cv2.VideoCapture(video_path)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or DEFAULT_FPS)
+    out_h = FRAME_H + renderer.hud_h + renderer.panel_h
+    vw = cv2.VideoWriter(out_mp4, cv2.VideoWriter_fourcc(*"mp4v"), fps, (FRAME_W, out_h))
+    if not vw.isOpened():
+        cap.release()
+        raise RuntimeError(f"Failed to open VideoWriter for {out_mp4}")
+
+    out_buf = np.empty((out_h, FRAME_W, 3), dtype=np.uint8)
+    print(f"[{tag}] Rendering {n_csv} frames -> {out_mp4}...")
+    fidx = 0
+    while fidx < n_csv:
+        ret, fr = cap.read()
+        if not ret:
+            break
+        comp = compose_dual_frame(
+            fr, renderer, fidx, fps, x_arr, y_arr, light_arr, state_arr, px_pts,
+            t_intro=t_intro, out_buf=out_buf,
+        )
+        vw.write(comp)
+        fidx += 1
+        if fidx % 40000 == 0:
+            elapsed = time.time() - t0
+            print(f"  [{tag}] Rendered {fidx}/{n_csv} ({fidx/elapsed:.0f} fps, elapsed {elapsed:.1f}s)")
+
+    cap.release()
+    vw.release()
+    dt = max(1e-3, time.time() - t0)
+    print(f"[{tag}] Finished rendering {fidx} frames in {dt:.1f}s ({fidx/dt:.0f} fps) -> {out_mp4}")
+    return out_mp4
+
+
+# =============================================================================
+# Per-Video Orchestration & CLI Entrypoint
+# =============================================================================
+
+def verify_calibration_visual(cal: ArenaCalibration, cache_dir: str, ref_bg_path: Optional[str]) -> str:
+    """Verify canonical 3D calibration and save calibration overlay image."""
+    print(f"Calibration RMSE = {cal.rmse_px:.2f} px")
+    print(f"fx={cal.K[0,0]:.1f}, fy={cal.K[1,1]:.1f}, cx={cal.K[0,2]:.1f}, cy={cal.K[1,2]:.1f}")
+    print(f"k1={cal.dist[0]:.4f}, k2={cal.dist[1]:.4f}")
+    print(f"Camera pos (cm): X={cal.cam_pos[0]:.2f}, Y={cal.cam_pos[1]:.2f}, Z={cal.cam_pos[2]:.2f}")
+
+    test_pts = [(10.0, 10.0, 1.5), (37.5, 10.0, 1.5), (62.5, 10.0, 1.5)]
+    uv_t = project_3d_points(cal.K, cal.dist, cal.rvec, cal.tvec, np.array(test_pts))
+    for (xw, yw, _), (u, v) in zip(test_pts, uv_t):
+        lx, ly = cal.lut_xy[int(round(v)), int(round(u))]
+        print(f"  LUT check ({xw:.1f},{yw:.1f}) -> px=({u:.1f},{v:.1f}) -> LUT=({lx:.2f},{ly:.2f})")
+
+    out_path = os.path.join(cache_dir, "canonical_cal_overlay.png")
+    if ref_bg_path and os.path.exists(ref_bg_path):
+        bg = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
+    else:
+        bg = np.full((FRAME_H, FRAME_W), 60, dtype=np.uint8)
+    save_calibration_overlay(bg, cal, out_path, title="canonical")
+    print(f"Saved calibration overlay: {out_path}")
+    return out_path
+
+
+def process_one_video(
+    tag: str,
+    video_path: str,
+    output_dir: Optional[str],
+    cache_dir: Optional[str],
+    ref_bg_path: Optional[str],
+    auto_align: bool,
+    run_extract: bool,
+    run_solve: bool,
+    run_render: bool,
+    skip_existing: bool,
+) -> str:
+    """Process one video through selected stages."""
+    v_out = output_dir if output_dir else os.path.dirname(video_path)
+    v_cache = cache_dir if cache_dir else os.path.join(v_out, "_tracking_cache")
+    os.makedirs(v_out, exist_ok=True)
+    os.makedirs(v_cache, exist_ok=True)
+
+    csv_target = os.path.join(v_out, f"{tag}_tracked.csv")
+    mp4_target = os.path.join(v_out, f"{tag}_tracked.mp4")
+
+    if skip_existing:
+        csv_ok = (not run_solve) or os.path.exists(csv_target)
+        mp4_ok = (not run_render) or os.path.exists(mp4_target)
+        if csv_ok and mp4_ok:
+            print(f"[{tag}] Outputs already exist; skipping (--skip-existing).")
+            return tag
+
+    det_npz = os.path.join(v_cache, f"{tag}_detections.npz")
+    if run_extract:
+        det_npz, _ = extract_candidates(
+            video_path, tag, v_cache, ref_bg_path=ref_bg_path, auto_align=auto_align
+        )
+    if run_solve:
+        if not os.path.exists(det_npz):
+            raise FileNotFoundError(f"Missing detection cache {det_npz}; run extraction first.")
+        solve_trajectory(det_npz, tag, video_path, v_out, v_cache)
+    if run_render:
+        render_video(video_path, tag, v_out)
+
+    return tag
+
+
+def build_parser() -> argparse.ArgumentParser:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    default_ref_bg = os.path.join(script_dir, "hbox_reference_bg.png")
+
+    parser = argparse.ArgumentParser(
+        description="H-Box mouse tracking, distortion correction, schematic movie & CSV export."
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="*",
+        default=[],
+        help="One or more video files or folders containing .avi/.mp4/.mov/.mkv videos (opens GUI when omitted)",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Open the graphical video selector and H-Box tracker UI.",
+    )
+    parser.add_argument(
+        "--no-gui",
+        action="store_true",
+        help="Do not open the GUI selector when no inputs are provided.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory for *_tracked.csv and *_tracked.mp4 (default: alongside each input video)",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Directory for intermediate detections and QC images (default: <output-dir>/_tracking_cache)",
+    )
+    parser.add_argument(
+        "--ref-bg",
+        default=default_ref_bg,
+        help="Reference dark background PNG used for automatic camera-shift alignment",
+    )
+    parser.add_argument("--no-align", action="store_true", help="Disable automatic camera-shift alignment")
+    parser.add_argument("--no-video", action="store_true", help="Skip rendering _tracked.mp4 (CSV + QC only)")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos")
+    parser.add_argument("--skip-existing", action="store_true", help="Skip videos whose outputs already exist")
+    parser.add_argument("--extract-only", action="store_true", help="Run Pass 1 extraction only")
+    parser.add_argument("--solve-only", action="store_true", help="Run Pass 2 solver + CSV only")
+    parser.add_argument("--render-only", action="store_true", help="Run Pass 3 MP4 render only")
+    parser.add_argument("--verify-cal", action="store_true", help="Verify canonical 3D camera calibration and exit")
+    return parser
+
+
+def _parse_splitlist(root: Any, picked: Any) -> List[str]:
+    if not picked:
+        return []
+    if isinstance(picked, str):
+        return [str(p) for p in root.tk.splitlist(picked)]
+    return [str(p) for p in picked]
+
+
+def _install_sigterm_handler() -> None:
+    """Translate SIGTERM on POSIX main thread into SystemExit for clean subprocess exit."""
+    if (
+        hasattr(signal, "SIGTERM")
+        and threading.current_thread() is threading.main_thread()
+    ):
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            raise SystemExit(143)
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+
+class HBoxTrackerGUI:
+    """Tkinter/ttk GUI for selecting H-Box videos, configuring options, and running tracking."""
+
+    STAGES = (
+        "All (Extract + Solve + Render)",
+        "Extract only",
+        "Solve only",
+        "Render only",
+    )
+
+    def __init__(
+        self,
+        root: Any,
+        initial_args: Optional[argparse.Namespace] = None,
+    ) -> None:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+
+        self._tk = tk
+        self._ttk = ttk
+        self._filedialog = filedialog
+        self._messagebox = messagebox
+        self.root = root
+
+        self.video_paths: List[Path] = []
+        self._seen_paths: set[Path] = set()
+        self.last_dir: Path = Path.cwd()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._queue: queue.Queue[Tuple[str, Any]] = queue.Queue()
+        self._poll_job: Optional[str] = None
+        self._user_stopped = False
+        self._closing = False
+        self._lockable_widgets: List[Any] = []
+
+        script_dir = Path(__file__).resolve().parent
+        default_ref_bg_path = script_dir / "hbox_reference_bg.png"
+        self._default_ref_bg = str(default_ref_bg_path) if default_ref_bg_path.is_file() else ""
+
+        out_init = (
+            str(initial_args.output_dir)
+            if initial_args is not None and initial_args.output_dir
+            else ""
+        )
+        cache_init = (
+            str(initial_args.cache_dir)
+            if initial_args is not None and initial_args.cache_dir
+            else ""
+        )
+        ref_bg_init = (
+            str(initial_args.ref_bg)
+            if initial_args is not None and initial_args.ref_bg
+            else self._default_ref_bg
+        )
+        render_mp4_init = not bool(initial_args.no_video) if initial_args is not None else True
+        align_init = not bool(initial_args.no_align) if initial_args is not None else True
+        skip_init = bool(initial_args.skip_existing) if initial_args is not None else False
+        workers_init = str(initial_args.workers) if initial_args is not None else "1"
+
+        stage_init = self.STAGES[0]
+        if initial_args is not None:
+            if initial_args.extract_only:
+                stage_init = "Extract only"
+            elif initial_args.solve_only:
+                stage_init = "Solve only"
+            elif initial_args.render_only:
+                stage_init = "Render only"
+
+        self.output_dir_var = tk.StringVar(value=out_init)
+        self.cache_dir_var = tk.StringVar(value=cache_init)
+        self.ref_bg_var = tk.StringVar(value=ref_bg_init)
+        self.render_video_var = tk.BooleanVar(value=render_mp4_init)
+        self.auto_align_var = tk.BooleanVar(value=align_init)
+        self.skip_existing_var = tk.BooleanVar(value=skip_init)
+        self.stage_var = tk.StringVar(value=stage_init)
+        self.workers_var = tk.StringVar(value=workers_init)
+        self.count_var = tk.StringVar(value="0 video(s) selected")
+        self.status_var = tk.StringVar(value="Ready — select H-Box video(s) or a folder.")
+
+        self._build_widgets()
+
+        if initial_args is not None and getattr(initial_args, "inputs", None):
+            try:
+                discovered = [Path(p) for _, p in discover_videos(initial_args.inputs)]
+                added = self.add_paths(discovered)
+                if added:
+                    self.status_var.set(f"Loaded {added} video(s) from CLI arguments.")
+            except Exception as exc:
+                self._append_log(f"[warning] Failed to load initial inputs: {exc}\n")
+
+    def _build_widgets(self) -> None:
+        tk = self._tk
+        ttk = self._ttk
+
+        main_frame = ttk.Frame(self.root, padding=12)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        main_frame.columnconfigure(0, weight=1)
+        main_frame.rowconfigure(0, weight=2)
+        main_frame.rowconfigure(2, weight=3)
+
+        # --- 1. Input Videos ---
+        in_frame = ttk.LabelFrame(main_frame, text="Input H-Box Videos", padding=8)
+        in_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
+        in_frame.columnconfigure(0, weight=1)
+        in_frame.rowconfigure(1, weight=1)
+
+        btn_bar = ttk.Frame(in_frame)
+        btn_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+        btn_add_files = ttk.Button(btn_bar, text="Add Videos...", command=self._on_add_files)
+        btn_add_folder = ttk.Button(btn_bar, text="Add Folder...", command=self._on_add_folder)
+        btn_remove = ttk.Button(btn_bar, text="Remove Selected", command=self.remove_selected)
+        btn_clear = ttk.Button(btn_bar, text="Clear", command=self.clear_videos)
+
+        btn_add_files.pack(side=tk.LEFT, padx=(0, 6))
+        btn_add_folder.pack(side=tk.LEFT, padx=(0, 6))
+        btn_remove.pack(side=tk.LEFT, padx=(0, 6))
+        btn_clear.pack(side=tk.LEFT)
+        ttk.Label(btn_bar, textvariable=self.count_var).pack(side=tk.RIGHT)
+
+        self._lockable_widgets.extend([btn_add_files, btn_add_folder, btn_remove, btn_clear])
+
+        list_container = ttk.Frame(in_frame)
+        list_container.grid(row=1, column=0, sticky="nsew")
+        list_container.columnconfigure(0, weight=1)
+        list_container.rowconfigure(0, weight=1)
+
+        self.listbox = tk.Listbox(list_container, selectmode=tk.EXTENDED, height=7)
+        y_scroll = ttk.Scrollbar(list_container, orient=tk.VERTICAL, command=self.listbox.yview)
+        x_scroll = ttk.Scrollbar(list_container, orient=tk.HORIZONTAL, command=self.listbox.xview)
+        self.listbox.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        self.listbox.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+
+        self.listbox.bind("<Delete>", self.remove_selected)
+        self.listbox.bind("<BackSpace>", self.remove_selected)
+
+        # --- 2. Output & Tracking Options ---
+        opt_frame = ttk.LabelFrame(main_frame, text="Output & Tracking Options", padding=8)
+        opt_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        opt_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(opt_frame, text="Output Folder:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
+        out_entry = ttk.Entry(opt_frame, textvariable=self.output_dir_var)
+        out_entry.grid(row=0, column=1, sticky="ew", pady=3)
+        btn_out_browse = ttk.Button(opt_frame, text="Browse...", command=self._on_browse_output_dir)
+        btn_out_reset = ttk.Button(opt_frame, text="Alongside Input", command=self._on_reset_output_dir)
+        btn_out_browse.grid(row=0, column=2, padx=(6, 4), pady=3)
+        btn_out_reset.grid(row=0, column=3, pady=3)
+
+        ttk.Label(opt_frame, text="Cache Folder:").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
+        cache_entry = ttk.Entry(opt_frame, textvariable=self.cache_dir_var)
+        cache_entry.grid(row=1, column=1, sticky="ew", pady=3)
+        btn_cache_browse = ttk.Button(opt_frame, text="Browse...", command=self._on_browse_cache_dir)
+        btn_cache_reset = ttk.Button(opt_frame, text="Default", command=self._on_reset_cache_dir)
+        btn_cache_browse.grid(row=1, column=2, padx=(6, 4), pady=3)
+        btn_cache_reset.grid(row=1, column=3, pady=3)
+
+        ttk.Label(opt_frame, text="Ref Background PNG:").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=3)
+        ref_entry = ttk.Entry(opt_frame, textvariable=self.ref_bg_var)
+        ref_entry.grid(row=2, column=1, sticky="ew", pady=3)
+        btn_ref_browse = ttk.Button(opt_frame, text="Browse...", command=self._on_browse_ref_bg)
+        btn_ref_reset = ttk.Button(opt_frame, text="Default", command=self._on_reset_ref_bg)
+        btn_ref_browse.grid(row=2, column=2, padx=(6, 4), pady=3)
+        btn_ref_reset.grid(row=2, column=3, pady=3)
+
+        opts_grid = ttk.Frame(opt_frame)
+        opts_grid.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        opts_grid.columnconfigure(2, weight=1)
+
+        chk_render = ttk.Checkbutton(
+            opts_grid, text="Render verification MP4", variable=self.render_video_var
+        )
+        chk_align = ttk.Checkbutton(
+            opts_grid, text="Auto-align camera shift", variable=self.auto_align_var
+        )
+        chk_skip = ttk.Checkbutton(
+            opts_grid, text="Skip existing outputs (--skip-existing)", variable=self.skip_existing_var
+        )
+
+        chk_render.grid(row=0, column=0, sticky="w", padx=(0, 16), pady=2)
+        chk_align.grid(row=0, column=1, sticky="w", padx=(0, 16), pady=2)
+        chk_skip.grid(row=1, column=0, sticky="w", padx=(0, 16), pady=2)
+
+        stage_frame = ttk.Frame(opts_grid)
+        stage_frame.grid(row=0, column=2, sticky="e", padx=(8, 0), pady=2)
+        ttk.Label(stage_frame, text="Stage:").pack(side=tk.LEFT, padx=(0, 6))
+        stage_combo = ttk.Combobox(
+            stage_frame,
+            textvariable=self.stage_var,
+            values=self.STAGES,
+            state="readonly",
+            width=26,
+        )
+        stage_combo.pack(side=tk.LEFT)
+
+        worker_frame = ttk.Frame(opts_grid)
+        worker_frame.grid(row=1, column=2, sticky="e", padx=(8, 0), pady=2)
+        ttk.Label(worker_frame, text="Workers:").pack(side=tk.LEFT, padx=(0, 6))
+        max_workers = max(1, os.cpu_count() or 4)
+        workers_spin = ttk.Spinbox(
+            worker_frame, from_=1, to=max_workers, textvariable=self.workers_var, width=5
+        )
+        workers_spin.pack(side=tk.LEFT)
+
+        self._lockable_widgets.extend(
+            [
+                out_entry,
+                btn_out_browse,
+                btn_out_reset,
+                cache_entry,
+                btn_cache_browse,
+                btn_cache_reset,
+                ref_entry,
+                btn_ref_browse,
+                btn_ref_reset,
+                chk_render,
+                chk_align,
+                chk_skip,
+                stage_combo,
+                workers_spin,
+            ]
+        )
+
+        # --- 3. Controls, Progress & Live Log ---
+        run_frame = ttk.LabelFrame(main_frame, text="Progress & Log", padding=8)
+        run_frame.grid(row=2, column=0, sticky="nsew")
+        run_frame.columnconfigure(0, weight=1)
+        run_frame.rowconfigure(2, weight=1)
+
+        ctrl_bar = ttk.Frame(run_frame)
+        ctrl_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+        self.btn_run = ttk.Button(ctrl_bar, text="Run H-Box Tracking", command=self.start_run)
+        self.btn_stop = ttk.Button(ctrl_bar, text="Stop", command=self.stop_run, state=tk.DISABLED)
+        self.btn_clear_log = ttk.Button(ctrl_bar, text="Clear Log", command=self._clear_log)
+        self.btn_run.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_stop.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_clear_log.pack(side=tk.LEFT)
+        ttk.Label(ctrl_bar, textvariable=self.status_var).pack(side=tk.RIGHT)
+
+        self.progress = ttk.Progressbar(run_frame, mode="determinate", maximum=100, value=0)
+        self.progress.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+
+        log_box = ttk.Frame(run_frame)
+        log_box.grid(row=2, column=0, sticky="nsew")
+        log_box.columnconfigure(0, weight=1)
+        log_box.rowconfigure(0, weight=1)
+
+        self.log_text = tk.Text(
+            log_box,
+            height=12,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+            font=("TkFixedFont", 10),
+        )
+        log_scroll = ttk.Scrollbar(log_box, orient=tk.VERTICAL, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        log_scroll.grid(row=0, column=1, sticky="ns")
+
+    def _update_count(self) -> None:
+        self.count_var.set(f"{len(self.video_paths)} video(s) selected")
+
+    def add_paths(self, paths: List[Path]) -> int:
+        """Add unique existing raw H-Box video files to the selection list."""
+        added = 0
+        for raw_path in paths:
+            rp = Path(raw_path).expanduser().resolve()
+            if not _is_raw_video(rp):
+                continue
+            if rp in self._seen_paths:
+                continue
+            self._seen_paths.add(rp)
+            self.video_paths.append(rp)
+            self.listbox.insert(self._tk.END, str(rp))
+            self.last_dir = rp.parent
+            added += 1
+        self._update_count()
+        return added
+
+    def add_folder_path(self, folder: Path) -> int:
+        """Discover raw H-Box videos inside folder and add them to the selection list."""
+        resolved_dir = Path(folder).expanduser().resolve()
+        try:
+            found = [Path(p) for _, p in discover_videos([str(resolved_dir)])]
+        except FileNotFoundError:
+            self._messagebox.showinfo(
+                "No Videos Found",
+                f"No raw videos (.avi, .mp4, .mov, .mkv) were found in:\n{resolved_dir}",
+                parent=self.root,
+            )
+            return 0
+        self.last_dir = resolved_dir
+        return self.add_paths(found)
+
+    def remove_selected(self, _event: Any = None) -> None:
+        """Remove highlighted entries from the selected video list."""
+        selected = list(self.listbox.curselection())
+        if not selected:
+            return
+        for idx in reversed(selected):
+            removed = self.video_paths.pop(idx)
+            self._seen_paths.discard(removed)
+            self.listbox.delete(idx)
+        self._update_count()
+        self.status_var.set(f"Removed {len(selected)} item(s) ({len(self.video_paths)} remaining).")
+
+    def clear_videos(self) -> None:
+        """Clear all selected videos from the list."""
+        self.video_paths.clear()
+        self._seen_paths.clear()
+        self.listbox.delete(0, self._tk.END)
+        self._update_count()
+        self.status_var.set("Cleared video selection.")
+
+    def _on_add_files(self) -> None:
+        picked = self._filedialog.askopenfilenames(
+            parent=self.root,
+            title="Select H-Box Video(s)",
+            initialdir=str(self.last_dir),
+            filetypes=[
+                ("Video files", "*.avi *.mp4 *.mov *.mkv *.AVI *.MP4 *.MOV *.MKV"),
+                ("AVI videos", "*.avi *.AVI"),
+                ("MP4 videos", "*.mp4 *.MP4"),
+                ("All files", "*.*"),
+            ],
+        )
+        paths = [Path(p) for p in _parse_splitlist(self.root, picked)]
+        if not paths:
+            return
+        added = self.add_paths(paths)
+        self.status_var.set(f"Added {added} video(s) ({len(self.video_paths)} total).")
+
+    def _on_add_folder(self) -> None:
+        picked = self._filedialog.askdirectory(
+            parent=self.root,
+            title="Select Folder Containing H-Box Videos",
+            initialdir=str(self.last_dir),
+            mustexist=True,
+        )
+        if not picked:
+            return
+        added = self.add_folder_path(Path(picked))
+        if added:
+            self.status_var.set(f"Added {added} video(s) from folder ({len(self.video_paths)} total).")
+
+    def _on_browse_output_dir(self) -> None:
+        start_dir = self.output_dir_var.get().strip() or str(self.last_dir)
+        picked = self._filedialog.askdirectory(
+            parent=self.root,
+            title="Select Output Folder",
+            initialdir=start_dir,
+        )
+        if picked:
+            self.output_dir_var.set(picked)
+
+    def _on_reset_output_dir(self) -> None:
+        self.output_dir_var.set("")
+
+    def _on_browse_cache_dir(self) -> None:
+        start_dir = self.cache_dir_var.get().strip() or self.output_dir_var.get().strip() or str(self.last_dir)
+        picked = self._filedialog.askdirectory(
+            parent=self.root,
+            title="Select Cache Folder",
+            initialdir=start_dir,
+        )
+        if picked:
+            self.cache_dir_var.set(picked)
+
+    def _on_reset_cache_dir(self) -> None:
+        self.cache_dir_var.set("")
+
+    def _on_browse_ref_bg(self) -> None:
+        start_dir = str(Path(self.ref_bg_var.get().strip()).parent) if self.ref_bg_var.get().strip() else str(self.last_dir)
+        picked = self._filedialog.askopenfilename(
+            parent=self.root,
+            title="Select Reference Background PNG",
+            initialdir=start_dir,
+            filetypes=[("PNG images", "*.png *.PNG"), ("All files", "*.*")],
+        )
+        if picked:
+            self.ref_bg_var.set(picked)
+
+    def _on_reset_ref_bg(self) -> None:
+        self.ref_bg_var.set(self._default_ref_bg)
+
+    def _clear_log(self) -> None:
+        self.log_text.configure(state=self._tk.NORMAL)
+        self.log_text.delete("1.0", self._tk.END)
+        self.log_text.configure(state=self._tk.DISABLED)
+
+    def _append_log(self, text: str) -> None:
+        self.log_text.configure(state=self._tk.NORMAL)
+        self.log_text.insert(self._tk.END, text)
+        self.log_text.see(self._tk.END)
+        self.log_text.configure(state=self._tk.DISABLED)
+
+    def _set_running_state(self, running: bool) -> None:
+        tk = self._tk
+        state = tk.DISABLED if running else tk.NORMAL
+        self.btn_run.configure(state=state)
+        self.btn_stop.configure(state=tk.NORMAL if running else tk.DISABLED)
+        for widget in self._lockable_widgets:
+            if not running and widget.winfo_class() == "TCombobox":
+                widget.configure(state="readonly")
+            else:
+                widget.configure(state=state)
+
+    def build_command(self) -> List[str]:
+        """Validate UI settings and build the subprocess CLI invocation."""
+        if not self.video_paths:
+            raise ValueError("Please select at least one H-Box video file or folder.")
+
+        try:
+            workers = int(self.workers_var.get().strip())
+        except ValueError as exc:
+            raise ValueError("Workers must be an integer >= 1.") from exc
+        if workers < 1:
+            raise ValueError("Workers must be >= 1.")
+
+        cmd = [
+            sys.executable,
+            "-u",
+            str(Path(__file__).resolve()),
+            "--no-gui",
+            *[str(p) for p in self.video_paths],
+            "--workers",
+            str(workers),
+        ]
+        out_dir = self.output_dir_var.get().strip()
+        if out_dir:
+            cmd.extend(["--output-dir", out_dir])
+        cache_dir = self.cache_dir_var.get().strip()
+        if cache_dir:
+            cmd.extend(["--cache-dir", cache_dir])
+        ref_bg = self.ref_bg_var.get().strip()
+        if ref_bg:
+            cmd.extend(["--ref-bg", ref_bg])
+        if not self.auto_align_var.get():
+            cmd.append("--no-align")
+        if not self.render_video_var.get():
+            cmd.append("--no-video")
+        if self.skip_existing_var.get():
+            cmd.append("--skip-existing")
+
+        stage = self.stage_var.get()
+        if stage == "Extract only":
+            cmd.append("--extract-only")
+        elif stage == "Solve only":
+            cmd.append("--solve-only")
+        elif stage == "Render only":
+            cmd.append("--render-only")
+        return cmd
+
+    def _reader_thread(self, proc: subprocess.Popen[str]) -> None:
+        try:
+            assert proc.stdout is not None
+            for line in iter(proc.stdout.readline, ""):
+                self._queue.put(("line", line))
+            proc.stdout.close()
+        except Exception as exc:
+            self._queue.put(("line", f"[gui-error] Failed reading output: {exc}\n"))
+        finally:
+            rc = proc.wait()
+            self._queue.put(("done", rc))
+
+    def start_run(self) -> None:
+        """Validate inputs and start H-Box tracking in a child process."""
+        if self._proc is not None:
+            return
+        try:
+            cmd = self.build_command()
+        except ValueError as exc:
+            self._messagebox.showerror("Invalid Settings", str(exc), parent=self.root)
+            return
+
+        self._user_stopped = False
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+        self._set_running_state(True)
+        self.progress.configure(mode="indeterminate", maximum=100, value=0)
+        self.progress.start(12)
+        self.status_var.set(f"Tracking {len(self.video_paths)} video(s)...")
+        self._append_log(f"[start] Tracking {len(self.video_paths)} video(s)...\n")
+
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            self._proc = subprocess.Popen(cmd, **popen_kwargs)
+        except Exception as exc:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+            self._set_running_state(False)
+            self.status_var.set("Failed to launch tracking process.")
+            self._messagebox.showerror("Launch Failed", str(exc), parent=self.root)
+            return
+
+        reader = threading.Thread(target=self._reader_thread, args=(self._proc,), daemon=True)
+        reader.start()
+        self._poll_job = self.root.after(50, self._poll_queue)
+
+    def _poll_queue(self) -> None:
+        finished_rc: Optional[int] = None
+        while True:
+            try:
+                kind, payload = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "line":
+                self._append_log(str(payload))
+            elif kind == "done":
+                finished_rc = int(payload)
+
+        if finished_rc is not None:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=100 if finished_rc == 0 else 0)
+            self._set_running_state(False)
+            self._proc = None
+            self._poll_job = None
+            if self._user_stopped:
+                self.status_var.set("Stopped by user.")
+                self._append_log("[stopped] Tracking stopped by user.\n")
+            elif finished_rc == 0:
+                self.status_var.set("Completed successfully.")
+            else:
+                self.status_var.set(f"Finished with errors (exit code {finished_rc}).")
+            return
+
+        if not self._closing and self._proc is not None:
+            self._poll_job = self.root.after(50, self._poll_queue)
+
+    def stop_run(self) -> None:
+        """Terminate the running H-Box tracking process cleanly."""
+        proc = self._proc
+        if proc is None:
+            return
+        self._user_stopped = True
+        self.status_var.set("Stopping...")
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def on_close(self) -> None:
+        """Stop any active child process and destroy the GUI window cleanly."""
+        self._closing = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            self.stop_run()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+        if self._poll_job is not None:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            self._poll_job = None
+        self.root.destroy()
+
+
+def launch_gui(initial_args: Optional[argparse.Namespace] = None) -> int:
+    """Launch the interactive Tkinter GUI for H-Box mouse tracking."""
+    try:
+        import tkinter as tk
+    except Exception as exc:
+        raise SystemExit(
+            f"Tkinter GUI is unavailable ({exc}). Pass input paths and --no-gui for CLI mode."
+        ) from exc
+
+    root = tk.Tk()
+    root.title("H-Box Mouse Tracker")
+    root.geometry("800x680")
+    root.minsize(660, 540)
+
+    app = HBoxTrackerGUI(root, initial_args=initial_args)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+
+    try:
+        root.lift()
+        root.attributes("-topmost", True)
+        root.after(200, lambda: root.attributes("-topmost", False))
+    except Exception:
+        pass
+
+    root.mainloop()
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
+    _install_sigterm_handler()
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.gui and args.no_gui:
+        parser.error("--gui and --no-gui cannot be used together")
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+
+    if args.verify_cal and not args.gui:
+        c_dir = args.cache_dir or os.path.join(args.output_dir or ".", "_tracking_cache")
+        os.makedirs(c_dir, exist_ok=True)
+        cal = calibrate_camera()
+        verify_calibration_visual(cal, c_dir, args.ref_bg)
+        return 0
+
+    if args.gui or (not args.inputs and not args.no_gui):
+        return launch_gui(args)
+    if not args.inputs:
+        raise SystemExit("No input video files or folders provided (and --no-gui specified).")
+
+    videos = discover_videos(args.inputs)
+    print(f"Discovered {len(videos)} video(s):")
+    for tag, vp in videos:
+        print(f"  - {tag} ({vp})")
+
+    single_stage = args.extract_only or args.solve_only or args.render_only
+    if single_stage:
+        run_extract = args.extract_only
+        run_solve = args.solve_only
+        run_render = args.render_only and (not args.no_video)
+    else:
+        run_extract = True
+        run_solve = True
+        run_render = not args.no_video
+
+    workers = max(1, min(args.workers, len(videos)))
+    if workers == 1:
+        for tag, vp in videos:
+            process_one_video(
+                tag=tag,
+                video_path=vp,
+                output_dir=args.output_dir,
+                cache_dir=args.cache_dir,
+                ref_bg_path=args.ref_bg,
+                auto_align=not args.no_align,
+                run_extract=run_extract,
+                run_solve=run_solve,
+                run_render=run_render,
+                skip_existing=args.skip_existing,
+            )
+    else:
+        print(f"Processing {len(videos)} videos across {workers} worker processes...")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = [
+                ex.submit(
+                    process_one_video,
+                    tag,
+                    vp,
+                    args.output_dir,
+                    args.cache_dir,
+                    args.ref_bg,
+                    not args.no_align,
+                    run_extract,
+                    run_solve,
+                    run_render,
+                    args.skip_existing,
+                )
+                for tag, vp in videos
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                done_tag = fut.result()
+                print(f"[{done_tag}] Worker finished.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
