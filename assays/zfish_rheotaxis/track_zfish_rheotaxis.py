@@ -395,11 +395,31 @@ def _build_wave_invariant_tail_map(
     delta_r = np.maximum(rg - rbg, 0.0)
 
     xs = abs_x0 + np.arange(g_roi.shape[1])
-    wall_zone = (np.abs(xs - calib.men_x_left) <= 60) | (np.abs(xs - calib.men_x_right) <= 60)
+    wall_zone = (
+        (np.abs(xs - calib.men_x_left) <= 60)
+        | (np.abs(xs - calib.men_x_right) <= 60)
+        | (np.abs(xs - calib.chamber_x_left) <= 35)
+        | (np.abs(xs - calib.chamber_x_right) <= 35)
+    )
     if np.any(wall_zone):
+        if g_roi.shape[0] >= 220:
+            men_dc = wall_zone & ((diff_clean > 2).mean(axis=0) >= 0.48)
+            if np.any(men_dc):
+                col_dc = np.where(men_dc, np.percentile(diff_clean, 70, axis=0).astype(np.float32), 0.0)
+                diff_clean = np.clip(diff_clean.astype(np.float32) - col_dc[None, :], 0.0, 255.0).astype(np.uint8)
         dr_u8 = np.clip(delta_r, 0.0, 255.0).astype(np.uint8)
         v_dr = cv2.dilate(cv2.morphologyEx(dr_u8, cv2.MORPH_OPEN, K_VERT_MEN), K_VERT_DIL).astype(np.float32)
         delta_r = np.where(wall_zone[None, :], np.maximum(delta_r - v_dr, 0.0), delta_r)
+        if g_roi.shape[0] >= 220:
+            men_dr = wall_zone & ((delta_r > 1.5).mean(axis=0) >= 0.48)
+            if np.any(men_dr):
+                col_dr = np.where(men_dr, np.percentile(delta_r, 70, axis=0).astype(np.float32), 0.0)
+                delta_r = np.maximum(delta_r - col_dr[None, :], 0.0)
+
+    ys = abs_y0 + np.arange(g_roi.shape[0])
+    net_zone = (ys <= calib.mesh_y_top + 22) | (ys >= calib.mesh_y_bot - 22)
+    if np.any(net_zone):
+        delta_r = np.where(net_zone[:, None], np.minimum(delta_r, 1.25 * diff_clean.astype(np.float32)), delta_r)
 
     comb = 0.55 * diff_clean.astype(np.float32) + 0.85 * delta_r
     tail_map = cv2.GaussianBlur(comb, (0, 0), sigmaX=0.65)
@@ -445,14 +465,14 @@ def _score_head_patch(
     if max_val < 12.0:
         return -1e9, (float(cx), float(cy)), (float(cx), float(cy)), (float(cx), float(cy)), 0.0, False
 
-    peak_thresh = max(12.0, 0.30 * max_val)
+    peak_thresh = max(12.0, 0.28 * max_val)
     ys_p, xs_p = np.where((sub >= dil - 1e-4) & (sub >= peak_thresh))
 
-    # Keep top 12 peaks by eye_map response, verifying real eye darkness above local floor
+    # Keep top 20 peaks by eye_map response, verifying real eye darkness above local floor
     local_bg_ref = float(np.percentile(sub_g, 75)) if sub_g.size else 120.0
-    if len(ys_p) > 12:
+    if len(ys_p) > 20:
         vals_p = sub[ys_p, xs_p]
-        top_idx = np.argsort(vals_p)[-12:]
+        top_idx = np.argsort(vals_p)[-20:]
         ys_p = ys_p[top_idx]
         xs_p = xs_p[top_idx]
 
@@ -525,9 +545,9 @@ def _score_head_patch(
             if fg_patch is not None and max(fg1, fg2) < 28.0:
                 continue
             sep = math.hypot(x2p - x1p, y2p - y1p)
-            if sep < 6.5 or sep > 21.0:
+            if sep < 6.0 or sep > 21.0:
                 continue
-            if strict_eye_sep and abs(sep - target_eye_sep) > 5.8:
+            if strict_eye_sep and abs(sep - target_eye_sep) > 6.4:
                 continue
             hx = 0.5 * (x1p + x2p)
             hy = 0.5 * (y1p + y2p)
@@ -566,7 +586,7 @@ def _score_head_patch(
             mot_pen = 0.0
             if prev_xy is not None:
                 d_prev = math.hypot(hx - prev_xy[0], hy - prev_xy[1])
-                mot_pen = 0.85 * d_prev
+                mot_pen = 0.55 * min(d_prev, 36.0) + 0.85 * max(0.0, d_prev - 36.0)
             anch_pen = 0.0
             if anchor_xy is not None:
                 d_anc = math.hypot(hx - anchor_xy[0], hy - anchor_xy[1])
@@ -869,6 +889,7 @@ def _trace_tail_centerline(
     roi_x0: int = 0,
     prev_tail_ego_xy: Optional[np.ndarray] = None,
     tail_age: int = 999,
+    open_tail_px: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float, List[float]]:
     """Trace larval midline from eye-anchored tail base (~11.5 px behind head) to distal tip."""
     ph, pw = tail_map.shape
@@ -898,6 +919,7 @@ def _trace_tail_centerline(
     pts_x: List[float] = [cur_x]
     pts_y: List[float] = [cur_y]
     pts_c_mid: List[float] = [float(base_vals[best_lo_i])]
+    pts_in_net: List[bool] = [(roi_y0 + cur_y <= calib.mesh_y_top + 20.0) or (roi_y0 + cur_y >= calib.mesh_y_bot - 20.0)]
     step_alphas: List[float] = []
 
     step_ds = 4.0
@@ -906,13 +928,33 @@ def _trace_tail_centerline(
     low_streak = 0
     cum_bend = 0.0
 
+    if open_tail_px is not None:
+        open_max_px = min(134.0, 1.08 * open_tail_px)
+        net_max_px = min(open_max_px, 1.00 * open_tail_px)
+        if tail_age <= 5 and prev_tail_len_px >= 0.55 * open_tail_px:
+            net_max_px = min(net_max_px, prev_tail_len_px + 12.0)
+        distal_thresh_px = 0.72 * open_tail_px
+    else:
+        open_max_px = 134.0
+        net_max_px = 134.0
+        distal_thresh_px = 80.0
+
     for s_idx in range(max_steps):
+        cur_len = (len(pts_x) - 1) * step_ds
         abs_cur_y = roi_y0 + cur_y
         abs_cur_x = roi_x0 + cur_x
         in_net = (abs_cur_y <= calib.mesh_y_top + 20.0) or (abs_cur_y >= calib.mesh_y_bot - 20.0)
         near_wall = (abs_cur_x <= calib.chamber_x_left + 32.0) or (abs_cur_x >= calib.chamber_x_right - 32.0)
-        if in_net or near_wall:
-            max_bend_deg = 24.0 if s_idx < 4 else 30.0
+
+        max_allowed = net_max_px if in_net else open_max_px
+        if cur_len + step_ds > max_allowed + 1e-6:
+            break
+
+        distal_in_net = in_net and (cur_len >= distal_thresh_px)
+        if distal_in_net:
+            max_bend_deg = 16.0
+        elif in_net or near_wall:
+            max_bend_deg = 24.0 if s_idx < 4 else 28.0
         else:
             max_bend_deg = 32.0 if s_idx < 3 else 42.0
         alphas = np.linspace(-math.radians(max_bend_deg), math.radians(max_bend_deg), 21)
@@ -956,7 +998,7 @@ def _trace_tail_centerline(
         if not np.any(valid_cand):
             break
 
-        bend_lam = 5.5 if (in_net or near_wall) else 2.6
+        bend_lam = 12.0 if distal_in_net else (5.5 if (in_net or near_wall) else 2.6)
         curv_pen = bend_lam * (alphas / math.radians(45.0)) ** 2
 
         temp_pen = np.zeros_like(alphas)
@@ -980,9 +1022,12 @@ def _trace_tail_centerline(
         best_ridge = float(ridge_val[best_i])
         best_mid = float(c_mid[best_i])
 
-        if best_ridge < 2.2 or best_mid < 2.5:
+        mid_thr = 5.0 if distal_in_net else 2.5
+        ridge_thr = 4.0 if distal_in_net else 2.2
+        max_low = 2 if distal_in_net else 3
+        if best_ridge < ridge_thr or best_mid < mid_thr:
             low_streak += 1
-            if low_streak >= 3:
+            if low_streak >= max_low:
                 break
         else:
             low_streak = 0
@@ -1012,17 +1057,21 @@ def _trace_tail_centerline(
         pts_x.append(cur_x)
         pts_y.append(cur_y)
         pts_c_mid.append(best_mid)
+        pts_in_net.append((roi_y0 + cur_y <= calib.mesh_y_top + 20.0) or (roi_y0 + cur_y >= calib.mesh_y_bot - 20.0))
         step_alphas.append(mean_alpha)
-        if len(pts_x) * step_ds > max(134.0, 1.18 * prev_tail_len_px):
-            break
 
-    # Trim trailing bridge steps that never saw tail signal again
-    while len(pts_x) > 2 and pts_c_mid[-1] < 2.5:
-        pts_x.pop()
-        pts_y.pop()
-        pts_c_mid.pop()
-        if step_alphas:
-            step_alphas.pop()
+    # Trim trailing bridge steps that never saw tail signal again (stricter on distal net crossings)
+    while len(pts_x) > 2:
+        trim_thr = 5.0 if (pts_in_net[-1] and ((len(pts_x) - 1) * step_ds >= distal_thresh_px)) else 2.5
+        if pts_c_mid[-1] < trim_thr:
+            pts_x.pop()
+            pts_y.pop()
+            pts_c_mid.pop()
+            pts_in_net.pop()
+            if step_alphas:
+                step_alphas.pop()
+        else:
+            break
 
     raw_x = np.asarray(pts_x, dtype=np.float64)
     raw_y = np.asarray(pts_y, dtype=np.float64)
@@ -1267,6 +1316,120 @@ def _solve_global_heading(
     return hdg_out
 
 
+def _calibrate_open_tail_length(
+    video_path: Path,
+    calib: ChamberCalibration,
+    head_x_px: np.ndarray,
+    head_y_px: np.ndarray,
+    head_vis: np.ndarray,
+    hdg_img_rad: np.ndarray,
+    left_eye_x_px: np.ndarray,
+    left_eye_y_px: np.ndarray,
+    right_eye_x_px: np.ndarray,
+    right_eye_y_px: np.ndarray,
+) -> float:
+    """Calibrate larval tail length per video from interior frames away from walls and nets."""
+    w, h = calib.width, calib.height
+    valid = head_vis & np.isfinite(hdg_img_rad)
+    c_strict = np.where(
+        valid
+        & (head_x_px > calib.chamber_x_left + 100)
+        & (head_x_px < calib.chamber_x_right - 100)
+        & (head_y_px > calib.mesh_y_top + 130)
+        & (head_y_px < calib.mesh_y_bot - 130)
+    )[0]
+    c_relax = np.where(
+        valid
+        & (head_x_px > calib.chamber_x_left + 40)
+        & (head_x_px < calib.chamber_x_right - 40)
+        & (head_y_px > calib.mesh_y_top + 65)
+        & (head_y_px < calib.mesh_y_bot - 65)
+    )[0]
+    cands = c_strict if len(c_strict) >= 40 else c_relax
+    if len(cands) == 0:
+        print(f"[Calib-Tail] {video_path.name}: no interior frames; fallback open_tail_px=108.0px (3.38mm)")
+        return 108.0
+
+    pick = cands[np.linspace(0, len(cands) - 1, min(70, len(cands)), dtype=int)]
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return 108.0
+
+    strict_lens: List[float] = []
+    relax_lens: List[float] = []
+    try:
+        for fidx_i in pick:
+            t = int(fidx_i)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, t)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            hx_abs = float(head_x_px[t])
+            hy_abs = float(head_y_px[t])
+            hg = float(hdg_img_rad[t])
+            x0 = max(0, int(round(hx_abs)) - ROI_HALF_PX)
+            x1 = min(w, int(round(hx_abs)) + ROI_HALF_PX)
+            y0 = max(0, int(round(hy_abs)) - ROI_HALF_PX)
+            y1 = min(h, int(round(hy_abs)) + ROI_HALF_PX)
+
+            g_roi = crop_to_gray(frame, y0, y1, x0, x1, calib.is_mono)
+            bg_roi = calib.select_bg_patch(t, y0, y1, x0, x1)
+            diff, bg_aligned = _net_aligned_diff(bg_roi, g_roi, y0, calib, t, (hx_abs - x0, hy_abs - y0))
+            diff_clean, tail_map = _build_wave_invariant_tail_map(g_roi, bg_aligned, diff, x0, y0, calib)
+
+            vlo = max(1, min(calib.chamber_x_left, int(math.floor(hx_abs)) - 14) - x0)
+            vhi = min((x1 - x0) - 2, max(calib.chamber_x_right, int(math.ceil(hx_abs)) + 14) - x0)
+            tx, ty, _, _ = _trace_tail_centerline(
+                tail_map,
+                (hx_abs - x0, hy_abs - y0),
+                (float(left_eye_x_px[t]) - x0, float(left_eye_y_px[t]) - y0),
+                (float(right_eye_x_px[t]) - x0, float(right_eye_y_px[t]) - y0),
+                hg,
+                valid_x_lo=vlo,
+                valid_x_hi=vhi,
+                prev_tail_len_px=110.0,
+                roi_y0=y0,
+                calib=calib,
+                roi_x0=x0,
+                open_tail_px=None,
+            )
+
+            th, tw = tail_map.shape
+            k = len(tx)
+            while k > 2:
+                xi = int(np.clip(round(tx[k - 1]), 0, tw - 1))
+                yi = int(np.clip(round(ty[k - 1]), 0, th - 1))
+                if tail_map[yi, xi] < 4.0 or diff_clean[yi, xi] < 4:
+                    k -= 1
+                else:
+                    break
+            if k < 3:
+                continue
+
+            tx_trim = tx[:k]
+            ty_trim = ty[:k]
+            slen = float(np.hypot(np.diff(tx_trim), np.diff(ty_trim)).sum())
+            if slen < 60.0:
+                continue
+
+            abs_tx = x0 + tx_trim
+            abs_ty = y0 + ty_trim
+            clear_y = bool(np.all((abs_ty > calib.mesh_y_top + 25.0) & (abs_ty < calib.mesh_y_bot - 25.0)))
+            if not clear_y:
+                continue
+            if np.all((abs_tx > calib.chamber_x_left + 45.0) & (abs_tx < calib.chamber_x_right - 45.0)):
+                strict_lens.append(slen)
+            if np.all((abs_tx > calib.chamber_x_left + 32.0) & (abs_tx < calib.chamber_x_right - 32.0)):
+                relax_lens.append(slen)
+    finally:
+        cap.release()
+
+    lens = strict_lens if len(strict_lens) >= 12 else relax_lens
+    open_tail_px = float(np.clip(np.median(lens), 76.0, 128.0)) if len(lens) >= 8 else 108.0
+    print(f"[Calib-Tail] {video_path.name}: open_tail_px={open_tail_px:.1f}px ({open_tail_px / PX_PER_MM:.2f}mm) from {len(lens)} open-arena frames")
+    return open_tail_px
+
+
 def pass2_fine_track(
     video_path: Path,
     calib: ChamberCalibration,
@@ -1367,18 +1530,24 @@ def pass2_fine_track(
         gx, gy = float(guide_x[t]), float(guide_y[t])
         locked = (prev_hx is not None) and (frames_since_vis <= 12)
         if locked:
-            pred_x = float(np.clip(prev_hx + 0.35 * prev_vx, calib.chamber_x_left - SOFT_WALL_MARGIN_PX + 2, calib.chamber_x_right + SOFT_WALL_MARGIN_PX - 2))
-            pred_y = float(np.clip(prev_hy + 0.35 * prev_vy, 4.0, h - 5.0))
+            pred_x = float(np.clip(prev_hx + 0.65 * prev_vx, calib.chamber_x_left - SOFT_WALL_MARGIN_PX + 2, calib.chamber_x_right + SOFT_WALL_MARGIN_PX - 2))
+            pred_y = float(np.clip(prev_hy + 0.65 * prev_vy, 4.0, h - 5.0))
             edge_lock_pad = 10 if (prev_hy >= h - 30.0 or prev_hy <= 30.0) else 2
-            res = _eval_center(frame, t, pred_x, pred_y, SEARCH_RAD_PX + edge_lock_pad, (prev_hx, prev_hy), prev_hdg, allow_soft_wall=True)
+            spd_px = math.hypot(prev_vx, prev_vy)
+            lock_r = min(56, int(round(28 + edge_lock_pad + 2.0 * spd_px)))
+            res = _eval_center(frame, t, pred_x, pred_y, lock_r, (prev_hx, prev_hy), prev_hdg, allow_soft_wall=True)
             sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = res
+            if (not used_pair) or sc < 165.0:
+                res_w = _eval_center(frame, t, pred_x, pred_y, 58, (prev_hx, prev_hy), prev_hdg, allow_soft_wall=True)
+                if res_w[13] and res_w[0] > sc + 35.0:
+                    sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = res_w
             min_sc = 12.0
         else:
             # Priority 2 recovery: check both last known position (including boundary re-entry) and Pass 1 guide
             best_res = _eval_center(frame, t, gx, gy, SEARCH_RAD_PX + 22, None, None)
             if prev_hx is not None:
                 res_p = _eval_center(frame, t, prev_hx, prev_hy, 60, (prev_hx, prev_hy), prev_hdg)
-                if res_p[0] > best_res[0] + (0.0 if (prev_hy >= h - 40 or prev_hy <= 40) else 6.0):
+                if res_p[13] and res_p[0] > 35.0 and res_p[0] > best_res[0] + (0.0 if (prev_hy >= h - 40 or prev_hy <= 40) else 6.0):
                     best_res = res_p
             sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = best_res
             min_sc = 18.0
@@ -1402,7 +1571,8 @@ def pass2_fine_track(
                 else:
                     if hy_abs < 8.0 or hy_abs > h - 9.0 or sc <= 30.0 or loc_d < 40.0:
                         accepted = False
-            if accepted and locked and math.hypot(hx_abs - prev_hx, hy_abs - prev_hy) > 30.0:
+            max_lock_step = min(60.0, (44.0 if (used_pair and sc >= 200.0) else 34.0) + 12.0 * frames_since_vis)
+            if accepted and locked and math.hypot(hx_abs - prev_hx, hy_abs - prev_hy) > max_lock_step:
                 accepted = False
 
         if (not accepted) and (not locked) and frames_since_vis >= 25 and (frames_since_vis % 5 == 0):
@@ -1411,7 +1581,9 @@ def pass2_fine_track(
                 rx_rec, ry_rec, _, _, _, _, _ = rec
                 res_r = _eval_center(frame, t, rx_rec, ry_rec, SEARCH_RAD_PX + 4, None, None)
                 sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = res_r
-                if sc > 18.0 and used_pair:
+                near_men = (abs(rx_rec - calib.men_x_left) <= 28.0) or (abs(rx_rec - calib.men_x_right) <= 28.0)
+                rec_min_sc = 140.0 if near_men else 95.0
+                if sc > rec_min_sc and used_pair:
                     hx_abs, hy_abs = x0 + h_p[0], y0 + h_p[1]
                     ea_x, ea_y = x0 + ea_p[0], y0 + ea_p[1]
                     eb_x, eb_y = x0 + eb_p[0], y0 + eb_p[1]
@@ -1422,8 +1594,8 @@ def pass2_fine_track(
             head_vis[t] = True
             pair_vis[t] = used_pair
             if prev_hx is not None and frames_since_vis == 0:
-                prev_vx = 0.6 * prev_vx + 0.4 * float(np.clip(hx_abs - prev_hx, -20.0, 20.0))
-                prev_vy = 0.6 * prev_vy + 0.4 * float(np.clip(hy_abs - prev_hy, -20.0, 20.0))
+                prev_vx = 0.45 * prev_vx + 0.55 * float(np.clip(hx_abs - prev_hx, -28.0, 28.0))
+                prev_vy = 0.45 * prev_vy + 0.55 * float(np.clip(hy_abs - prev_hy, -28.0, 28.0))
             else:
                 prev_vx, prev_vy = 0.0, 0.0
             frames_since_vis = 0
@@ -1495,6 +1667,20 @@ def pass2_fine_track(
             right_eye_x_px[t] = hx_abs - half_sep * u_left_img_x
             right_eye_y_px[t] = hy_abs - half_sep * u_left_img_y
 
+    # Pre-Pass 2B: Calibrate per-video larval tail length from open-arena frames away from boundaries
+    open_tail_px = _calibrate_open_tail_length(
+        video_path,
+        calib,
+        head_x_px,
+        head_y_px,
+        head_vis,
+        hdg_img_rad,
+        left_eye_x_px,
+        left_eye_y_px,
+        right_eye_x_px,
+        right_eye_y_px,
+    )
+
     # Pass 2B: Trace tail midline using globally smooth heading
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -1504,7 +1690,8 @@ def pass2_fine_track(
     prev_tail_ego_xy: Optional[np.ndarray] = None
     prev_tail_hdg: Optional[float] = None
     tail_age = 999
-    running_tail_len = 108.0
+    running_tail_len = open_tail_px
+    last_tail_len = open_tail_px
     t0_b = time.time()
 
     for t in range(n):
@@ -1516,6 +1703,7 @@ def pass2_fine_track(
             if tail_age > 5:
                 prev_tail_ego_xy = None
                 prev_tail_hdg = None
+                last_tail_len = running_tail_len
             continue
 
         hx_abs = float(head_x_px[t])
@@ -1550,25 +1738,43 @@ def pass2_fine_track(
             hg,
             valid_x_lo=max(1, min(calib.chamber_x_left, int(math.floor(hx_abs)) - 14) - x0),
             valid_x_hi=min((x1 - x0) - 2, max(calib.chamber_x_right, int(math.ceil(hx_abs)) + 14) - x0),
-            prev_tail_len_px=running_tail_len,
+            prev_tail_len_px=(last_tail_len if tail_age <= 5 else running_tail_len),
             roi_y0=y0,
             calib=calib,
             prev_step_alphas=(prev_step_alphas if tail_age <= 3 else None),
             roi_x0=x0,
             prev_tail_ego_xy=rot_prev_ego,
             tail_age=tail_age,
+            open_tail_px=open_tail_px,
         )
         raw_tail_px[t] = (x0 + rx_p, y0 + ry_p, rlen)
         raw_tail_lens[t] = rlen
-        if rlen >= 0.45 * running_tail_len and len(s_alphas) >= 5:
+        if rlen >= 0.45 * open_tail_px and len(s_alphas) >= 5:
             prev_step_alphas = s_alphas
             prev_tail_ego_xy = np.column_stack([rx_p - (hx_abs - x0), ry_p - (hy_abs - y0)])
             prev_tail_hdg = hg
             tail_age = 0
         else:
             tail_age += 1
-        if rlen >= 80.0:
-            running_tail_len = 0.96 * running_tail_len + 0.04 * rlen
+            if tail_age > 5:
+                last_tail_len = running_tail_len
+
+        if rlen >= 0.55 * open_tail_px:
+            last_tail_len = float(np.clip(rlen, 0.55 * open_tail_px, 1.08 * open_tail_px))
+
+        abs_tx = x0 + rx_p
+        abs_ty = y0 + ry_p
+        tail_clear = (
+            len(abs_tx) >= 3
+            and (calib.chamber_x_left + 32.0 < hx_abs < calib.chamber_x_right - 32.0)
+            and (calib.mesh_y_top + 22.0 < hy_abs < calib.mesh_y_bot - 22.0)
+            and bool(np.all((abs_tx > calib.chamber_x_left + 32.0) & (abs_tx < calib.chamber_x_right - 32.0)))
+            and bool(np.all((abs_ty > calib.mesh_y_top + 22.0) & (abs_ty < calib.mesh_y_bot - 22.0)))
+        )
+        if tail_clear and (0.78 * open_tail_px <= rlen <= 1.08 * open_tail_px):
+            running_tail_len = float(
+                np.clip(0.96 * running_tail_len + 0.04 * rlen, 0.88 * open_tail_px, 1.06 * open_tail_px)
+            )
 
         if (t + 1) % 2500 == 0 or t == n - 1:
             dt = max(time.time() - t0_b, 1e-6)
@@ -1587,16 +1793,83 @@ def pass2_fine_track(
         "pair_vis": pair_vis,
         "raw_tail_px": raw_tail_px,
         "raw_tail_lens": raw_tail_lens,
+        "open_tail_px": open_tail_px,
         "guide_x": guide_x,
         "guide_y": guide_y,
     }
+
+
+def _ray_to_img_edge(hx: float, hy: float, bx: float, by: float, w: int, h: int) -> float:
+    """Return ray distance (px) from tail base along posterior axis to image boundary."""
+    sx = hx + 11.5 * bx
+    sy = hy + 11.5 * by
+    if sx < 1.0 or sx > float(w - 2) or sy < 1.0 or sy > float(h - 2):
+        return 0.0
+    ts: List[float] = []
+    if bx > 1e-6:
+        ts.append((float(w - 2) - sx) / bx)
+    elif bx < -1e-6:
+        ts.append((1.0 - sx) / bx)
+    if by > 1e-6:
+        ts.append((float(h - 2) - sy) / by)
+    elif by < -1e-6:
+        ts.append((1.0 - sy) / by)
+    pos = [t for t in ts if t >= 0.0]
+    return float(min(pos)) if pos else 0.0
+
+
+def _clip_polyline_to_img(px: np.ndarray, py: np.ndarray, w: int, h: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Clip a polyline cleanly where it first exits [1, w-2] x [1, h-2]."""
+    xlo, xhi = 1.0, float(w - 2)
+    ylo, yhi = 1.0, float(h - 2)
+    if len(px) == 0:
+        return px.copy(), py.copy()
+
+    def _inside(x: float, y: float) -> bool:
+        return xlo <= x <= xhi and ylo <= y <= yhi
+
+    ox: List[float] = []
+    oy: List[float] = []
+    x0, y0 = float(px[0]), float(py[0])
+    if not _inside(x0, y0):
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    ox.append(x0)
+    oy.append(y0)
+    for k in range(1, len(px)):
+        x1, y1 = float(px[k]), float(py[k])
+        if _inside(x1, y1):
+            ox.append(x1)
+            oy.append(y1)
+            continue
+        dx = x1 - ox[-1]
+        dy = y1 - oy[-1]
+        t_exit = 1.0
+        if dx < -1e-9:
+            t_exit = min(t_exit, (xlo - ox[-1]) / dx)
+        elif dx > 1e-9:
+            t_exit = min(t_exit, (xhi - ox[-1]) / dx)
+        if dy < -1e-9:
+            t_exit = min(t_exit, (ylo - oy[-1]) / dy)
+        elif dy > 1e-9:
+            t_exit = min(t_exit, (yhi - oy[-1]) / dy)
+        t_exit = max(0.0, min(1.0, t_exit))
+        ix = float(np.clip(ox[-1] + t_exit * dx, xlo, xhi))
+        iy = float(np.clip(oy[-1] + t_exit * dy, ylo, yhi))
+        if math.hypot(ix - ox[-1], iy - oy[-1]) > 0.25:
+            ox.append(ix)
+            oy.append(iy)
+        break
+    if len(ox) == 1:
+        ox.append(ox[0])
+        oy.append(oy[0])
+    return np.asarray(ox, dtype=np.float64), np.asarray(oy, dtype=np.float64)
 
 
 def build_final_dataframe(calib: ChamberCalibration, track: Dict[str, Any]) -> pd.DataFrame:
     """Smooth 500 Hz eye/head/tail kinematics, enforce handedness & equal-arclength tail, export DataFrame."""
     n = calib.n_frames
     fps = calib.fps
-    h = calib.height
+    w, h = calib.width, calib.height
 
     hx_px = track["head_x_px"].copy()
     hy_px = track["head_y_px"].copy()
@@ -1714,46 +1987,47 @@ def build_final_dataframe(calib: ChamberCalibration, track: Dict[str, Any]) -> p
         else:
             head_speed_mm_s[sa_i:sb_i] = np.hypot(np.gradient(hx_mm[sa_i:sb_i]) * fps, np.gradient(hy_mm[sa_i:sb_i]) * fps)
 
-    # Calibrate reference larval tail length from clean interior frames
-    interior_m = (
-        head_vis
-        & present
-        & (hx_px > calib.men_x_left + 20)
-        & (hx_px < calib.men_x_right - 20)
-        & (hy_px > calib.mesh_y_top + 40)
-        & (hy_px < calib.mesh_y_bot - 40)
-        & (raw_tail_lens >= 55.0)
-    )
-    if int(np.count_nonzero(interior_m)) >= 30:
-        ref_tail_px = float(np.clip(np.percentile(raw_tail_lens[interior_m], 85), 88.0, 134.0))
-    else:
-        valid_lens = raw_tail_lens[raw_tail_lens >= 55.0]
-        ref_tail_px = float(np.clip(np.percentile(valid_lens, 84), 88.0, 134.0)) if len(valid_lens) else 108.0
+    # Reference larval tail length calibrated per video from open-arena frames away from boundaries
+    ref_tail_px = float(track.get("open_tail_px", 108.0))
+
+    edge_dist_px = np.zeros(n, dtype=np.float64)
+    for t in np.where(present)[0]:
+        hg_t = float(hdg_img[t]) if np.isfinite(hdg_img[t]) else 0.0
+        edge_dist_px[t] = _ray_to_img_edge(float(hx_px[t]), float(hy_px[t]), -math.cos(hg_t), -math.sin(hg_t), w, h)
 
     tail_px_all = np.full((n, N_TAIL_PTS, 2), np.nan, dtype=np.float64)
-    tail_state = np.full(n, "occluded", dtype=object)
+    tail_state = np.full(n, "estimated", dtype=object)
+    partial_raw: List[Optional[Tuple[np.ndarray, np.ndarray, float]]] = [None] * n
 
     for t in range(n):
         if head_not_present[t]:
             tail_state[t] = "not_present"
             continue
         item = raw_tail_px[t]
-        if item is None:
-            continue
-        tx_raw, ty_raw, tlen = item
-        if len(tx_raw) < 3 or tlen < 0.35 * ref_tail_px:
-            continue
-        if tlen >= 0.72 * ref_tail_px:
-            use_len = min(tlen, ref_tail_px)
-            tail_state[t] = "visible"
+        min_usable = min(0.22 * ref_tail_px, max(12.0, 0.55 * edge_dist_px[t]))
+        if item is not None:
+            tx_raw, ty_raw, tlen = item
+            if len(tx_raw) >= 3 and tlen >= min_usable:
+                distal_ty = ty_raw[len(ty_raw) // 2 :]
+                distal_in_net = bool(np.any((distal_ty <= calib.mesh_y_top + 20.0) | (distal_ty >= calib.mesh_y_bot - 20.0)))
+                frame_max_len = 1.00 * ref_tail_px if distal_in_net else min(134.0, 1.07 * ref_tail_px)
+                if tlen >= 0.72 * ref_tail_px:
+                    use_len = min(tlen, frame_max_len)
+                    tail_state[t] = "visible"
+                else:
+                    use_len = tlen
+                    tail_state[t] = "partial"
+                    partial_raw[t] = (tx_raw, ty_raw, tlen)
+                rx_t, ry_t = _resample_polyline(tx_raw, ty_raw, N_TAIL_PTS, target_len=use_len)
+                tail_px_all[t, :, 0] = rx_t
+                tail_px_all[t, :, 1] = ry_t
+                continue
+        if edge_dist_px[t] < 16.0:
+            tail_state[t] = "not_present"
         else:
-            use_len = tlen
-            tail_state[t] = "partial"
-        rx_t, ry_t = _resample_polyline(tx_raw, ty_raw, N_TAIL_PTS, target_len=use_len)
-        tail_px_all[t, :, 0] = rx_t
-        tail_px_all[t, :, 1] = ry_t
+            tail_state[t] = "estimated"
 
-    # Repair brief 1-4 frame tail-tip glitch islands before <=5-frame bridging & smoothing
+    # Repair brief 1-4 frame tail-tip glitch islands before body-frame estimation & smoothing
     for sa, sb in zip(np.where(pres_edges == 1)[0], np.where(pres_edges == -1)[0]):
         sa_i, sb_i = int(sa), int(sb)
         vis_idx = np.where((tail_state[sa_i:sb_i] == "visible") | (tail_state[sa_i:sb_i] == "partial"))[0] + sa_i
@@ -1767,8 +2041,10 @@ def build_final_dataframe(calib: ChamberCalibration, track: Dict[str, Any]) -> p
                 repaired = False
                 for m in (1, 2, 3, 4):
                     if k + m < len(vis_idx) and math.hypot(float(tip_x[k + m] - tip_x[k - 1]), float(tip_y[k + m] - tip_y[k - 1])) <= 26.0:
-                        tail_state[vis_idx[k : k + m]] = "occluded"
-                        tail_px_all[vis_idx[k : k + m]] = np.nan
+                        for idx_r in vis_idx[k : k + m]:
+                            tail_state[idx_r] = "not_present" if edge_dist_px[idx_r] < 16.0 else "estimated"
+                            tail_px_all[idx_r] = np.nan
+                            partial_raw[idx_r] = None
                         k += m + 1
                         repaired = True
                         break
@@ -1776,38 +2052,145 @@ def build_final_dataframe(calib: ChamberCalibration, track: Dict[str, Any]) -> p
                     continue
             k += 1
 
-    # Upgrade brief (<=5 frames = 10ms) occluded tail gaps inside present spans & apply light temporal filter
-    good_t = (tail_state == "visible") | (tail_state == "partial")
+    # Estimate missing in-frame tail postures & complete shadowed distal segments in heading-aligned body coordinates
     for sa, sb in zip(np.where(pres_edges == 1)[0], np.where(pres_edges == -1)[0]):
         sa_i, sb_i = int(sa), int(sb)
-        loc_good_t = np.where(good_t[sa_i:sb_i])[0] + sa_i
-        if len(loc_good_t) == 0:
-            continue
-        # Mark <=5 frame internal tail gaps as "partial" (bridged smoothly)
-        occ_sub = tail_state[sa_i:sb_i] == "occluded"
-        occ_e = np.diff(np.r_[False, occ_sub, False].astype(int))
-        for ga, gb in zip(np.where(occ_e == 1)[0], np.where(occ_e == -1)[0]):
-            if (gb - ga) <= 5 and ga > 0 and gb < (sb_i - sa_i):
-                tail_state[sa_i + ga : sa_i + gb] = "partial"
-
+        span_len = sb_i - sa_i
         sub_idx = np.arange(sa_i, sb_i, dtype=np.float64)
-        ego_x = tail_px_all[sa_i:sb_i, :, 0] - hx_px[sa_i:sb_i, None]
-        ego_y = tail_px_all[sa_i:sb_i, :, 1] - hy_px[sa_i:sb_i, None]
-        if len(loc_good_t) < (sb_i - sa_i):
+        c_h = np.cos(hdg_img[sa_i:sb_i])
+        s_h = np.sin(hdg_img[sa_i:sb_i])
+
+        direct_good = (tail_state[sa_i:sb_i] == "visible") | (tail_state[sa_i:sb_i] == "partial")
+        full_good = tail_state[sa_i:sb_i] == "visible"
+        loc_direct = np.where(direct_good)[0] + sa_i
+        loc_full = np.where(full_good)[0] + sa_i
+        if len(loc_full) == 0:
+            loc_full = loc_direct
+
+        dx_t = tail_px_all[sa_i:sb_i, :, 0] - hx_px[sa_i:sb_i, None]
+        dy_t = tail_px_all[sa_i:sb_i, :, 1] - hy_px[sa_i:sb_i, None]
+        body_s = dx_t * c_h[:, None] + dy_t * s_h[:, None]
+        body_l = -dx_t * s_h[:, None] + dy_t * c_h[:, None]
+
+        # Build interpolated reference shape from visible traces (preferring full_good for full length)
+        full_s = np.zeros((span_len, N_TAIL_PTS), dtype=np.float64)
+        full_l = np.zeros((span_len, N_TAIL_PTS), dtype=np.float64)
+        if len(loc_full) > 0:
             for k in range(N_TAIL_PTS):
-                ego_x[:, k] = np.interp(sub_idx, loc_good_t, ego_x[loc_good_t - sa_i, k])
-                ego_y[:, k] = np.interp(sub_idx, loc_good_t, ego_y[loc_good_t - sa_i, k])
-        vis_or_part = (tail_state[sa_i:sb_i] == "visible") | (tail_state[sa_i:sb_i] == "partial")
-        vp_edges = np.diff(np.r_[False, vis_or_part, False].astype(int))
-        for va, vb in zip(np.where(vp_edges == 1)[0], np.where(vp_edges == -1)[0]):
+                full_s[:, k] = np.interp(sub_idx, loc_full, body_s[loc_full - sa_i, k])
+                full_l[:, k] = np.interp(sub_idx, loc_full, body_l[loc_full - sa_i, k])
+        else:
+            for k in range(N_TAIL_PTS):
+                full_s[:, k] = -(11.5 + (float(k) / float(N_TAIL_PTS - 1)) * ref_tail_px)
+                full_l[:, k] = 0.0
+
+        dir_s = np.zeros((span_len, N_TAIL_PTS), dtype=np.float64)
+        dir_l = np.zeros((span_len, N_TAIL_PTS), dtype=np.float64)
+        if len(loc_direct) > 0:
+            for k in range(N_TAIL_PTS):
+                dir_s[:, k] = np.interp(sub_idx, loc_direct, body_s[loc_direct - sa_i, k])
+                dir_l[:, k] = np.interp(sub_idx, loc_direct, body_l[loc_direct - sa_i, k])
+        else:
+            dir_s[:, :] = full_s
+            dir_l[:, :] = full_l
+
+        # 1. Fill in-frame "estimated" frames from heading-aligned reference + temporal lateral decay
+        for i in range(span_len):
+            t = sa_i + i
+            if tail_state[t] != "estimated":
+                continue
+            dt_near = float(np.min(np.abs(loc_direct - t))) if len(loc_direct) > 0 else 1e6
+            decay = math.exp(-max(0.0, dt_near - 15.0) / 35.0)
+            # Use local dir_s/dir_l for brief <=5 frame gaps when neighbor is >=0.72*ref, else full_s/full_l
+            use_full = (dt_near > 5.0) or (len(loc_full) > 0 and float(np.hypot(np.diff(dir_s[i]), np.diff(dir_l[i])).sum()) < 0.72 * ref_tail_px)
+            bs = full_s[i] if use_full else dir_s[i]
+            bl = (full_l[i] if use_full else dir_l[i]) * decay
+            ex = hx_px[t] + bs * c_h[i] - bl * s_h[i]
+            ey = hy_px[t] + bs * s_h[i] + bl * c_h[i]
+            cx_e, cy_e = _clip_polyline_to_img(ex, ey, w, h)
+            clen = float(np.hypot(np.diff(cx_e), np.diff(cy_e)).sum()) if len(cx_e) >= 2 else 0.0
+            if clen < 10.0:
+                tail_state[t] = "not_present"
+                tail_px_all[t] = np.nan
+            else:
+                rx_e, ry_e = _resample_polyline(cx_e, cy_e, N_TAIL_PTS)
+                tail_px_all[t, :, 0] = rx_e
+                tail_px_all[t, :, 1] = ry_e
+
+        # 2. Hybrid proximal-traced + distal-estimated completion for short wall/net-shadowed partial frames
+        for i in range(span_len):
+            t = sa_i + i
+            if tail_state[t] != "partial" or partial_raw[t] is None:
+                continue
+            tx_r, ty_r, tlen_r = partial_raw[t]
+            if tlen_r >= 0.65 * ref_tail_px or edge_dist_px[t] < 0.85 * ref_tail_px:
+                continue
+            tip_x_r, tip_y_r = float(tx_r[-1]), float(ty_r[-1])
+            in_shadow = (
+                tip_x_r <= calib.chamber_x_left + 40.0
+                or tip_x_r >= calib.chamber_x_right - 40.0
+                or tip_y_r <= calib.mesh_y_top + 25.0
+                or tip_y_r >= calib.mesh_y_bot - 25.0
+            )
+            if not in_shadow:
+                continue
+            dt_full = float(np.min(np.abs(loc_full - t))) if len(loc_full) > 0 else 1e6
+            decay_f = math.exp(-max(0.0, dt_full - 15.0) / 35.0)
+            ref_x = hx_px[t] + full_s[i] * c_h[i] - (full_l[i] * decay_f) * s_h[i]
+            ref_y = hy_px[t] + full_s[i] * s_h[i] + (full_l[i] * decay_f) * c_h[i]
+            ref_segs = np.hypot(np.diff(ref_x), np.diff(ref_y))
+            ref_s_arc = np.r_[0.0, np.cumsum(ref_segs)]
+            est_len = float(ref_s_arc[-1])
+            if est_len <= tlen_r + 8.0:
+                continue
+            qs_dist = np.linspace(tlen_r, min(ref_tail_px, est_len), 9)[1:]
+            dist_rx = np.interp(qs_dist, ref_s_arc, ref_x)
+            dist_ry = np.interp(qs_dist, ref_s_arc, ref_y)
+            # Align distal increments smoothly with local traced tip direction near the junction
+            tan_tr = math.atan2(float(ty_r[-1] - ty_r[max(0, len(ty_r) - 3)]), float(tx_r[-1] - tx_r[max(0, len(tx_r) - 3)]))
+            k_ref0 = int(np.searchsorted(ref_s_arc, tlen_r))
+            k_a = max(0, min(len(ref_x) - 2, k_ref0 - 1))
+            tan_rf = math.atan2(float(ref_y[k_a + 1] - ref_y[k_a]), float(ref_x[k_a + 1] - ref_x[k_a]))
+            d_rot = wrap_rad_pm_pi(tan_tr - tan_rf)
+            # Shift reference distal continuation to tip, decaying tip-tangent blend along distal half
+            sx_cur, sy_cur = tip_x_r, tip_y_r
+            prev_rx, prev_ry = float(np.interp(tlen_r, ref_s_arc, ref_x)), float(np.interp(tlen_r, ref_s_arc, ref_y))
+            add_x: List[float] = []
+            add_y: List[float] = []
+            for j_d in range(len(dist_rx)):
+                dvx = float(dist_rx[j_d] - prev_rx)
+                dvy = float(dist_ry[j_d] - prev_ry)
+                prev_rx, prev_ry = float(dist_rx[j_d]), float(dist_ry[j_d])
+                w_rot = max(0.0, 1.0 - (j_d / max(1.0, 0.7 * len(dist_rx)))) * d_rot
+                cr, sr = math.cos(w_rot), math.sin(w_rot)
+                sx_cur += dvx * cr - dvy * sr
+                sy_cur += dvx * sr + dvy * cr
+                add_x.append(sx_cur)
+                add_y.append(sy_cur)
+            comb_x = np.r_[tx_r, np.asarray(add_x, dtype=np.float64)]
+            comb_y = np.r_[ty_r, np.asarray(add_y, dtype=np.float64)]
+            cx_c, cy_c = _clip_polyline_to_img(comb_x, comb_y, w, h)
+            rx_c, ry_c = _resample_polyline(cx_c, cy_c, N_TAIL_PTS, target_len=min(ref_tail_px, est_len))
+            tail_px_all[t, :, 0] = rx_c
+            tail_px_all[t, :, 1] = ry_c
+
+        # Recompute body coordinates across all non-absent frames & smooth lightly
+        dx_t = tail_px_all[sa_i:sb_i, :, 0] - hx_px[sa_i:sb_i, None]
+        dy_t = tail_px_all[sa_i:sb_i, :, 1] - hy_px[sa_i:sb_i, None]
+        body_s = dx_t * c_h[:, None] + dy_t * s_h[:, None]
+        body_l = -dx_t * s_h[:, None] + dy_t * c_h[:, None]
+        has_tail = tail_state[sa_i:sb_i] != "not_present"
+        ht_edges = np.diff(np.r_[False, has_tail, False].astype(int))
+        for va, vb in zip(np.where(ht_edges == 1)[0], np.where(ht_edges == -1)[0]):
             if vb - va >= 5:
                 for k in range(N_TAIL_PTS):
-                    ego_x[va:vb, k] = savgol_filter(ego_x[va:vb, k], 5, 2, mode="interp")
-                    ego_y[va:vb, k] = savgol_filter(ego_y[va:vb, k], 5, 2, mode="interp")
-        tail_px_all[sa_i:sb_i, :, 0] = hx_px[sa_i:sb_i, None] + ego_x
-        tail_px_all[sa_i:sb_i, :, 1] = hy_px[sa_i:sb_i, None] + ego_y
+                    bs_sm = savgol_filter(body_s[va:vb, k], 5, 2, mode="interp")
+                    bl_sm = savgol_filter(body_l[va:vb, k], 5, 2, mode="interp")
+                    tail_px_all[sa_i + va : sa_i + vb, k, 0] = hx_px[sa_i + va : sa_i + vb] + bs_sm * c_h[va:vb] - bl_sm * s_h[va:vb]
+                    tail_px_all[sa_i + va : sa_i + vb, k, 1] = hy_px[sa_i + va : sa_i + vb] + bs_sm * s_h[va:vb] + bl_sm * c_h[va:vb]
 
     tail_px_all[head_not_present] = np.nan
+    tail_px_all[tail_state == "not_present"] = np.nan
 
     # Convert tail keypoints to metric world coords & compute tail length / tip bend / curvature
     tail_wx = tail_px_all[:, :, 0] * MM_PER_PX
@@ -1847,7 +2230,15 @@ def build_final_dataframe(calib: ChamberCalibration, track: Dict[str, Any]) -> p
     overall_state = np.where(
         head_not_present,
         "not_present",
-        np.where(~head_vis | (tail_state == "occluded"), "occluded", np.where(tail_state == "partial", "partial", "visible")),
+        np.where(
+            ~head_vis,
+            "occluded",
+            np.where(
+                tail_state == "estimated",
+                "estimated",
+                np.where((tail_state == "partial") | (tail_state == "not_present"), "partial", "visible"),
+            ),
+        ),
     )
 
     data: Dict[str, Any] = {
@@ -1898,6 +2289,7 @@ def _draw_tail_and_head_on_crop(
     tx: np.ndarray,
     ty: np.ndarray,
     draw_tail: bool,
+    is_estimated: bool = False,
 ) -> None:
     """Draw head midpoint, heading arrow, left/right eyes, and 9 tail keypoints onto a zoomed BGR crop."""
     def _pt(ax: float, ay: float) -> Tuple[int, int]:
@@ -1905,12 +2297,19 @@ def _draw_tail_and_head_on_crop(
 
     if draw_tail and np.all(np.isfinite(tx)) and np.all(np.isfinite(ty)):
         t_pts = np.array([_pt(float(tx[k]), float(ty[k])) for k in range(N_TAIL_PTS)], dtype=np.int32)
-        cv2.polylines(patch_bgr, [t_pts], False, (40, 175, 255), 2, cv2.LINE_AA)
-        for k in range(N_TAIL_PTS):
-            # Color gradient from orange at tail base (k=0) to red/magenta at distal tip (k=8)
-            frac = k / float(N_TAIL_PTS - 1)
-            col = (int(round(20 + 210 * frac)), int(round(210 * (1.0 - 0.7 * frac))), 255)
-            cv2.circle(patch_bgr, tuple(t_pts[k]), 4 if k in (0, N_TAIL_PTS - 1) else 3, col, -1, cv2.LINE_AA)
+        if is_estimated:
+            cv2.polylines(patch_bgr, [t_pts], False, (90, 200, 255), 1, cv2.LINE_AA)
+            for k in range(N_TAIL_PTS):
+                frac = k / float(N_TAIL_PTS - 1)
+                col = (int(round(60 + 180 * frac)), int(round(215 * (1.0 - 0.55 * frac))), 255)
+                cv2.circle(patch_bgr, tuple(t_pts[k]), 4 if k in (0, N_TAIL_PTS - 1) else 3, col, 1, cv2.LINE_AA)
+        else:
+            cv2.polylines(patch_bgr, [t_pts], False, (40, 175, 255), 2, cv2.LINE_AA)
+            for k in range(N_TAIL_PTS):
+                # Color gradient from orange at tail base (k=0) to red/magenta at distal tip (k=8)
+                frac = k / float(N_TAIL_PTS - 1)
+                col = (int(round(20 + 210 * frac)), int(round(210 * (1.0 - 0.7 * frac))), 255)
+                cv2.circle(patch_bgr, tuple(t_pts[k]), 4 if k in (0, N_TAIL_PTS - 1) else 3, col, -1, cv2.LINE_AA)
 
     # Heading arrow (+X right, +Y up -> image -sin)
     hrad = math.radians(hdg_deg)
@@ -2036,7 +2435,7 @@ def save_spotcheck_grid(video_path: Path, out_path: Path, calib: ChamberCalibrat
                 mid_x, mid_y = float(hx_px[nf]), float(hy_px[nf])
             else:
                 mid_x, mid_y = 0.5 * calib.width, 0.5 * h
-        elif t_st[fi] not in ("occluded", "not_present") and np.isfinite(tx_px[fi, 4]) and np.isfinite(ty_px[fi, 4]):
+        elif t_st[fi] != "not_present" and np.isfinite(tx_px[fi, 4]) and np.isfinite(ty_px[fi, 4]):
             mid_x = hx_px[fi] + 0.45 * (tx_px[fi, 4] - hx_px[fi])
             mid_y = hy_px[fi] + 0.45 * (ty_px[fi, 4] - hy_px[fi])
         else:
@@ -2066,7 +2465,8 @@ def save_spotcheck_grid(video_path: Path, out_path: Path, calib: ChamberCalibrat
                 hdg[fi],
                 tx_px[fi],
                 ty_px[fi],
-                draw_tail=(t_st[fi] not in ("occluded", "not_present")),
+                draw_tail=(t_st[fi] != "not_present"),
+                is_estimated=(t_st[fi] == "estimated"),
             )
         else:
             cv2.putText(zoom, "NOT PRESENT (out of view)", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (90, 140, 255), 1, cv2.LINE_AA)
@@ -2194,7 +2594,7 @@ def render_verification_video(
     # Smooth body midpoint for steady zoom framing enclosing head + complete tail
     pres_m = (h_st != "not_present") & np.isfinite(hx_px) & np.isfinite(hy_px)
     hrad_arr = np.radians(np.where(np.isfinite(hdg), hdg, 0.0))
-    has_mid = pres_m & (t_st != "occluded") & (t_st != "not_present") & np.isfinite(tx_px[:, 4]) & np.isfinite(ty_px[:, 4])
+    has_mid = pres_m & (t_st != "not_present") & np.isfinite(tx_px[:, 4]) & np.isfinite(ty_px[:, 4])
     zoom_cx_raw = np.where(has_mid, hx_px + 0.45 * (tx_px[:, 4] - hx_px), hx_px - 34.0 * np.cos(hrad_arr))
     zoom_cy_raw = np.where(has_mid, hy_px + 0.45 * (ty_px[:, 4] - hy_px), hy_px + 34.0 * np.sin(hrad_arr))
     if np.any(pres_m):
@@ -2302,7 +2702,8 @@ def render_verification_video(
                 hdg[fi],
                 tx_px[fi],
                 ty_px[fi],
-                draw_tail=(t_st[fi] not in ("occluded", "not_present")),
+                draw_tail=(t_st[fi] != "not_present"),
+                is_estimated=(t_st[fi] == "estimated"),
             )
             cv2.putText(right_p, "L-eye (cyan) | R-eye (mag) | Head (grn) | Tail0..8", (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (240, 240, 245), 1, cv2.LINE_AA)
         else:
@@ -2366,6 +2767,7 @@ def run_audit(video_path: Path, calib: ChamberCalibration, df: pd.DataFrame) -> 
     hnp = int((df["head_tracking_state"] == "not_present").sum())
     pv = int((df["tail_tracking_state"] == "visible").sum())
     pp = int((df["tail_tracking_state"] == "partial").sum())
+    pe = int((df["tail_tracking_state"] == "estimated").sum())
     po = int((df["tail_tracking_state"] == "occluded").sum())
     pnp = int((df["tail_tracking_state"] == "not_present").sum())
 
@@ -2382,7 +2784,7 @@ def run_audit(video_path: Path, calib: ChamberCalibration, df: pd.DataFrame) -> 
     print(f"Chamber: x=[{calib.chamber_x_left},{calib.chamber_x_right}] ({(calib.chamber_x_right - calib.chamber_x_left) * MM_PER_PX:.2f}mm), mesh_y=[{calib.mesh_y_top},{calib.mesh_y_bot}]")
     print(f"Head: vis={hv}/{n} ({100.0 * hv / n:.2f}%) not_present={hnp} | max_step={max_step:.3f}mm (>1mm: {n_gt_1mm}) | p95_spd={p95_spd:.1f}mm/s max={max_spd:.1f}mm/s")
     print(f"Eyes: inter_eye_med={eye_med:.3f}mm (sd={eye_std:.3f}mm)")
-    print(f"Tail: vis={pv} ({100.0 * pv / n:.1f}%) partial={pp} ({100.0 * pp / n:.1f}%) occ={po} ({100.0 * po / n:.1f}%) not_present={pnp} | med_len={tl_med:.2f}mm")
+    print(f"Tail: vis={pv} ({100.0 * pv / n:.1f}%) partial={pp} ({100.0 * pp / n:.1f}%) est={pe} ({100.0 * pe / n:.1f}%) occ={po} ({100.0 * po / n:.1f}%) not_present={pnp} | med_len={tl_med:.2f}mm")
     print("==========================================\n")
 
 

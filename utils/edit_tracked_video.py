@@ -657,25 +657,133 @@ class ZfishRheotaxisAdapter(BehaviorAdapter):
         wy = (float(self.raw_h - 1) - ry) * self.MM_PER_PX
         return wx, wy
 
-    def world_to_video_px(self, wx: float, wy: float, vf: int, feature: FeatureSpec) -> Optional[Tuple[float, float]]:
+    def _vector_display_len_world(self, feature: FeatureSpec) -> float:
+        return 0.8
+
+    def _world_to_right_px(self, wx: float, wy: float, vf: int) -> Tuple[float, float]:
         rx = float(wx) * self.PX_PER_MM
         ry = float(self.raw_h - 1) - float(wy) * self.PX_PER_MM
         zx0, zy0 = self._zoom_origin(vf)
         scale = self.RIGHT_W / float(2 * self.CROP_HALF)
-        ux = self.LEFT_W + (rx - zx0) * scale
-        vy = (ry - zy0) * scale
-        if self.LEFT_W <= ux <= self.LEFT_W + self.RIGHT_W and 0.0 <= vy <= self.PAN_H:
+        return self.LEFT_W + (rx - zx0) * scale, (ry - zy0) * scale
+
+    def _world_to_left_px(self, wx: float, wy: float) -> Tuple[float, float]:
+        rx = float(wx) * self.PX_PER_MM
+        ry = float(self.raw_h - 1) - float(wy) * self.PX_PER_MM
+        return rx * (self.LEFT_W / float(self.raw_w)), ry * (self.PAN_H / float(self.raw_h))
+
+    def _in_right_panel(self, x: float, y: float) -> bool:
+        return self.LEFT_W <= x <= self.LEFT_W + self.RIGHT_W and 0.0 <= y <= self.PAN_H
+
+    @staticmethod
+    def _clip_segment_to_box(
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+        xlo: float,
+        ylo: float,
+        xhi: float,
+        yhi: float,
+    ) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+        """Parametrically clip segment p0->p1 to [xlo, xhi] x [ylo, yhi] preserving orientation."""
+        x0, y0 = p0
+        dx = p1[0] - x0
+        dy = p1[1] - y0
+        t0, t1 = 0.0, 1.0
+        for p, q in ((-dx, x0 - xlo), (dx, xhi - x0), (-dy, y0 - ylo), (dy, yhi - y0)):
+            if abs(p) < 1e-12:
+                if q < 0.0:
+                    return None
+            else:
+                r = q / p
+                if p < 0.0:
+                    if r > t1:
+                        return None
+                    if r > t0:
+                        t0 = r
+                else:
+                    if r < t0:
+                        return None
+                    if r < t1:
+                        t1 = r
+        return (x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy)
+
+    def world_to_video_px(self, wx: float, wy: float, vf: int, feature: FeatureSpec) -> Optional[Tuple[float, float]]:
+        ux, vy = self._world_to_right_px(wx, wy, vf)
+        if self._in_right_panel(ux, vy):
             return ux, vy
         # Fallback to left overview panel if outside right crop
-        lx = rx * (self.LEFT_W / float(self.raw_w))
-        ly = ry * (self.PAN_H / float(self.raw_h))
-        return lx, ly
+        return self._world_to_left_px(wx, wy)
+
+    def get_feature_overlay(self, df: pd.DataFrame, sf: int, vf: int, feature: FeatureSpec) -> Dict[str, Any]:
+        row = df.iloc[sf]
+        if self._is_feature_hidden(row, feature):
+            return {"kind": feature.kind, "pts": []}
+
+        if feature.kind == "vector":
+            ang = row[feature.columns[0]]
+            if pd.isna(ang):
+                return {"kind": "vector", "pts": []}
+            anchor = self.get_feature_by_key(feature.anchor_feature) if feature.anchor_feature else None
+            if anchor is None or self._is_feature_hidden(row, anchor):
+                return {"kind": "vector", "pts": []}
+            ax_v, ay_v = row[anchor.columns[0]], row[anchor.columns[1]]
+            if pd.isna(ax_v) or pd.isna(ay_v):
+                return {"kind": "vector", "pts": []}
+            rad = math.radians(float(ang))
+            step_w = self._vector_display_len_world(feature)
+            wx0, wy0 = float(ax_v), float(ay_v)
+            wx1, wy1 = wx0 + step_w * math.cos(rad), wy0 + step_w * math.sin(rad)
+
+            p0_r = self._world_to_right_px(wx0, wy0, vf)
+            p1_r = self._world_to_right_px(wx1, wy1, vf)
+            if self._in_right_panel(*p0_r):
+                clipped = self._clip_segment_to_box(
+                    p0_r, p1_r, float(self.LEFT_W) + 1.0, 1.0, float(self.LEFT_W + self.RIGHT_W) - 1.0, float(self.PAN_H) - 1.0
+                )
+            else:
+                p0_l = self._world_to_left_px(wx0, wy0)
+                p1_l = self._world_to_left_px(wx1, wy1)
+                clipped = self._clip_segment_to_box(
+                    p0_l, p1_l, 1.0, 1.0, float(self.LEFT_W) - 1.0, float(self.PAN_H) - 1.0
+                )
+            if clipped is None:
+                return {"kind": "vector", "pts": []}
+            cp0, cp1 = clipped
+            if math.hypot(cp1[0] - cp0[0], cp1[1] - cp0[1]) < 2.0:
+                return {"kind": "vector", "pts": []}
+            return {"kind": "vector", "pts": [cp0, cp1]}
+
+        if feature.kind == "polyline":
+            raw_world: List[Tuple[float, float]] = []
+            for k in range(feature.n_points):
+                vx, vy = row[feature.columns[2 * k]], row[feature.columns[2 * k + 1]]
+                if pd.isna(vx) or pd.isna(vy):
+                    continue
+                raw_world.append((float(vx), float(vy)))
+            if not raw_world:
+                return {"kind": "polyline", "pts": []}
+            right_pts = [self._world_to_right_px(wx, wy, vf) for wx, wy in raw_world]
+            if any(self._in_right_panel(ux, vy) for ux, vy in right_pts):
+                pts = [
+                    (
+                        float(min(max(ux, self.LEFT_W + 1.0), self.LEFT_W + self.RIGHT_W - 1.0)),
+                        float(min(max(vy, 1.0), self.PAN_H - 1.0)),
+                    )
+                    for ux, vy in right_pts
+                ]
+            else:
+                pts = [self._world_to_left_px(wx, wy) for wx, wy in raw_world]
+            return {"kind": "polyline", "pts": pts}
+
+        return super().get_feature_overlay(df, sf, vf, feature)
 
     def state_choices(self, col: str) -> List[str]:
         if col == "water_flow":
             return ["OFF", "ON"]
-        if col in ("tail_tracking_state", "tracking_state"):
-            return ["visible", "partial", "occluded", "not_present"]
+        if col == "tail_tracking_state":
+            return ["visible", "partial", "estimated", "not_present"]
+        if col == "tracking_state":
+            return ["visible", "partial", "estimated", "occluded", "not_present"]
         return ["visible", "occluded", "not_present"]
 
     def apply_point_edit(self, df: pd.DataFrame, sf: int, feature: FeatureSpec, wx: float, wy: float) -> None:
@@ -932,7 +1040,15 @@ class ZfishRheotaxisAdapter(BehaviorAdapter):
         df["tracking_state"] = np.where(
             h_st == "not_present",
             "not_present",
-            np.where((h_st != "visible") | (t_st == "occluded"), "occluded", np.where(t_st == "partial", "partial", "visible")),
+            np.where(
+                h_st != "visible",
+                "occluded",
+                np.where(
+                    t_st == "estimated",
+                    "estimated",
+                    np.where((t_st == "partial") | (t_st == "not_present"), "partial", "visible"),
+                ),
+            ),
         )
 
 
