@@ -44,16 +44,17 @@ Provide `spec.md` and the development video paths to a multimodal, code-executin
 
 ## Step 4: Visual Review & Timestamped Feedback
 
-Even when quantitative metrics look clean, always inspect `_cal_overlay.png`, `_spotcheck.png`, and a few minutes of `_tracked.mp4`. When you spot an error, give **timestamped, non-overfitting feedback** using the template in [`prompts/spec_scaffold.md`](../prompts/spec_scaffold.md):
+Even when quantitative metrics look clean, always inspect `_cal_overlay.png`, `_spotcheck.png`, and a few minutes of `_tracked.mp4`. You can open any `_tracked.mp4` in [`utils/review_tracked_video.py`](../utils/review_tracked_video.py) to scrub frame-by-frame, tag problematic frames, write session-wide observations, and export a structured `<stem>_feedback.md` report with an annotated contact sheet and cropped PNGs to feed directly back to the development agent:
 
 > *In `video_B` around `00:18–00:20`, the tracker leaves the torso and follows its reflection on the right wall. Inspect those frames, fix the underlying floor-masking or outlier-rejection logic (do not hardcode frame numbers), re-run all development videos, and verify both the fixed frames and `00:04–00:07` in `video_A` to confirm no regression.*
 
 ---
 
-## Step 5: Freeze & Deploy Offline
+## Step 5: Freeze, Deploy & Optional Manual Refinement
 
 Once all development and regression clips pass visual and quantitative QC:
 
 1. **Freeze the bundle:** Save the final `track_<assay>.py`, any static calibration asset (e.g., `hbox_reference_bg.png`), `spec.md`, and `requirements.txt`.
 2. **Test fresh installation:** Run the frozen script on a reference video in a clean `venv` (`pip install -r requirements.txt`) with no LLM or network access.
 3. **Deploy at scale:** Process new experimental cohorts via the embedded GUI or `--no-gui --workers N --skip-existing`, keeping `_cal_overlay.png` and `_spotcheck.png` as lightweight per-session QC logs.
+4. **Optional post-hoc manual fixes:** If rare ambiguous frames still need manual adjustment in an already-tracked cohort, open `<stem>_tracked.mp4` and `<stem>_tracked.csv` in [`utils/edit_tracked_video.py`](../utils/edit_tracked_video.py) to click/trace replacements and save `<stem>_edited.csv` alongside an updated `<stem>_tracked.mp4`.

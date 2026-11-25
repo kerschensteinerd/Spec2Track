@@ -30,14 +30,14 @@ Rather than passing multi-hour raw videos into an LLM or annotating keypoints fr
 3. **Code Synthesis + Built-in Self-QC:** The agent writes a standalone Python script that generates two mandatory diagnostic artifacts in `_tracking_cache/`:
    - `_cal_overlay.png`: Visual projection of calibrated 3D arena wireframes, zone boundaries, or eye ROIs directly onto the video frame.
    - `_spotcheck.png`: A multi-frame montage automatically sampling normal frames, lighting transitions, arena boundaries, occlusions/blinks, and the largest frame-to-frame jumps.
-4. **Scientist Review & Regression Testing:** The scientist reviews `_cal_overlay.png`, `_spotcheck.png`, and sample `_tracked.mp4` overlays, supplying timestamped corrections (e.g., *"at 00:18–00:20, wall glare pulls the floor mask"*). Fixes must resolve the underlying geometric/algorithmic cause and pass regression checks across all prior development recordings before freeze.
+4. **Scientist Review & Regression Testing:** The scientist reviews `_cal_overlay.png`, `_spotcheck.png`, and sample `_tracked.mp4` overlays—optionally using [`utils/review_tracked_video.py`](../utils/review_tracked_video.py) to flag problem frames and export a compact `.md` report with annotated contact sheets and PNG crops—supplying timestamped corrections (e.g., *"at 00:18–00:20, wall glare pulls the floor mask"*). Fixes must resolve the underlying geometric/algorithmic cause and pass regression checks across all prior development recordings before freeze.
 
 ### Phase 2: Frozen Standalone Runtime (Unlimited Recordings)
 Once frozen, the script is a single self-contained `.py` file (plus any static calibration reference like `hbox_reference_bg.png`) running on 6 standard Python packages:
 
 - **Deterministic & Offline:** Zero LLM or external API calls; identical inputs yield identical CSVs.
 - **CPU-Efficient:** Background extraction, vectorized NumPy lookup tables, and dynamic programming process multi-hour recordings on standard lab desktops/laptops.
-- **Dual Interface:** Every modern pipeline embeds a lazy-imported `tkinter` GUI (activated with zero arguments or `--gui`) for point-and-click batch runs, alongside full `--no-gui` CLI flags (`--workers`, `--skip-existing`, `--no-video`, `--calibrate-only`) for scripted pipelines.
+- **Dual Interface & Post-Hoc Editing:** Every modern pipeline embeds a lazy-imported `tkinter` GUI (activated with zero arguments or `--gui`) for point-and-click batch runs alongside `--no-gui` CLI flags (`--workers`, `--skip-existing`, `--no-video`, `--calibrate-only`, `--from-csv`). For rare edge frames in frozen datasets, [`utils/edit_tracked_video.py`](../utils/edit_tracked_video.py) provides behavior-adaptive manual clicking/tracing that exports `_edited.csv` and updates `_tracked.mp4`.
 
 ---
 
@@ -49,19 +49,20 @@ Although each assay script is tailored to its experimental setup, Spec2Track con
 Wide-angle lenses and off-axis overhead cameras warp straight arena walls and introduce **parallax** between the floor (`Z = 0 cm`) and an animal's torso center (`Z ≈ 1.5 cm`). Scripts in `h_box/`, `open_field/`, `pole_descent/`, `looming/`, and `predation/` fit camera intrinsics, extrinsics, and radial distortion (`k1`, `k2`) via `scipy.optimize.least_squares`—using sub-pixel Sobel/blackhat seam peaks (`open_field`, `looming`, `predation`), known 3D structural correspondences (`h_box`), or automatic checkerboard corner detection (`pole_descent`) with robust `soft_l1` loss to reject specular glare.
 
 ### 2. Epoch-Aware Temporal Background Modeling
-Long behavioral sessions exhibit slow illumination drift and abrupt stimulus switches (e.g., 20-minute Dark/Light blocks). Rather than maintaining a single global background image, scripts build separated dark/light percentile backgrounds (`p85`/`p90`/`p95`) across temporal keyframes and normalize per-frame floor brightness via lookup-table gain scaling.
+Long behavioral sessions exhibit slow illumination drift and abrupt stimulus switches (e.g., 20-minute Dark/Light blocks or static-to-flow meniscus transitions). Rather than maintaining a single global background image, scripts build separated dark/light or static/flow percentile backgrounds (`p85`/`p90`/`p95`) across temporal keyframes (`open_field`, `looming`, `zfish_rheotaxis`), normalize per-frame floor brightness via lookup-table gain scaling, and apply phase-correlation alignment on flexing woven flow nets (`zfish_rheotaxis`).
 
 ### 3. Distractor & Reflection Masking
-Glossy acrylic walls mirror the mouse and prey (`looming`, `predation`), corneal IR LEDs create bright glints inside the pupil, and overhead room lights reflect off glass floors. Using the calibrated 3D geometry, scripts mask out pixels outside the true floor volume, inpaint or exclude saturated corneal glints before ellipse fitting (`pupil`), and isolate static specular highlights (`pole_descent`).
+Glossy acrylic walls mirror the mouse, prey, or zebrafish (`looming`, `predation`, `zfish_rheotaxis`), corneal IR LEDs create bright glints inside the pupil, vertical optical meniscus stripes track along chamber walls during flow onset, and overhead room lights reflect off glass floors. Using the calibrated arena geometry, scripts mask out pixels outside the true floor/wall volume while permitting soft near-wall margins with contrast-gated reflection rejection (`zfish_rheotaxis`), suppress vertical meniscus stripes and use wave-invariant thin-ridge fusion for translucent larval tails, inpaint saturated corneal glints before ellipse fitting (`pupil`), and isolate static specular highlights (`pole_descent`).
 
 ### 4. Viterbi Dynamic-Programming Trajectory Solver
-Frame-by-frame argmax detection fails when an animal briefly hides behind a 35 cm wall overhang, enters a translucent shelter, or occludes smaller prey. A forward-backward Viterbi solver enforces physical continuity—penalizing impossible wall crossings or large per-second displacements (scaled by real `FrameTimestamps.csv` intervals when camera stutters occur), resolving 360° heading with a circular Viterbi solver (`looming`, `predation`), or allowing jump-tolerant prey association (`predation`)—and cleanly labels inferred intervals rather than silently fabricating high-confidence observations.
+Frame-by-frame argmax detection fails when an animal briefly hides behind a 35 cm wall overhang, enters a translucent shelter, or occludes smaller prey. A forward-backward Viterbi solver enforces physical continuity—penalizing impossible wall crossings or large per-second displacements (scaled by real `FrameTimestamps.csv` intervals when camera stutters occur), resolving 360° heading with a circular 72-state Viterbi solver (`looming`, `predation`, `zfish_rheotaxis` with wall-masked trunk polarity), or allowing jump-tolerant prey association (`predation`)—and cleanly labels inferred intervals rather than silently fabricating high-confidence observations.
 
 ### 5. Explicit State Semantics (`visible` vs. `occluded` vs. `blink` vs. `not_present`)
 Spec2Track distinguishes explicit tracking states in every CSV:
 - **`visible`**: Target directly observed and localized.
-- **`occluded`** (or **`occluded_by_mouse`** / **`interpolated`** in `predation`): Target physically present in the arena but hidden (e.g., behind a tall wall or under the predator); position is inferred from arena topology, assigned to the predator's head (`occluded_by_mouse`), or linearly `interpolated` across non-occluded jumps.
-- **`blink` / `absent` / `not_present`**: Target absent or unmeasurable (e.g., eyelid closed in `pupil`, or animal not yet introduced); coordinates are explicitly recorded as `NaN` rather than interpolated.
+- **`partial`** (`zfish_rheotaxis`): Head tracked with partially truncated or briefly bridged (`<= 5` frame) tail midline.
+- **`occluded`** (or **`occluded_by_mouse`** / **`interpolated`** in `predation`): Target physically present in the arena but hidden (e.g., behind a tall wall, obscured by mesh, or under the predator); position is inferred from arena topology/continuity, assigned to the predator's head (`occluded_by_mouse`), or linearly `interpolated` across non-occluded jumps.
+- **`blink` / `absent` / `not_present`**: Target absent or unmeasurable (e.g., eyelid closed in `pupil`, animal not yet introduced, or boundary exit out of field of view in `zfish_rheotaxis`); coordinates are explicitly recorded as `NaN` rather than interpolated.
 
 ---
 

@@ -16,6 +16,9 @@
 *.pickle
 *.pkl
 *_tracked.csv
+*_edited.csv
+*_feedback.md
+*_feedback_frames/
 _tracking_cache/
 
 # Python / Jupyter / OS / Secrets

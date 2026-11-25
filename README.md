@@ -44,7 +44,7 @@ For a deeper breakdown of the calibration math, temporal background models, Vite
 
 ## Implemented Assays
 
-All six assay pipelines below were developed from the specifications archived in [`assays/*/spec.md`](prompts/README.md) and ship as self-contained scripts with both a `tkinter` GUI (launched when run with no arguments) and a headless CLI.
+All seven assay pipelines below were developed from the specifications archived in [`assays/*/spec.md`](prompts/README.md) and ship as self-contained scripts with both a `tkinter` GUI (launched when run with no arguments) and a headless CLI.
 
 ![Spec2Track Assay Gallery](docs/images/assay_gallery.png)
 
@@ -56,8 +56,9 @@ All six assay pipelines below were developed from the specifications archived in
 | **4. Pole Descent Visual Cliff** | `32×32 in` (`81.28×81.28 cm`) checkerboard box + vertical pole & cone; tilted overhead RGB | Automatic checkerboard corner detection (`CB_RMSE < 0.5 px`); 3D pose & shallow-quadrant ID; overhead light-glare rejection | `(x, y, z)` in cm, `angle_to_shallow_deg`, `region` (`pole`/`cone`/`surface`), `quadrant` (`shallow`/`deep`) | [`assays/pole_descent/`](assays/pole_descent/README.md) · [`spec.md`](assays/pole_descent/spec.md) |
 | **5. Looming Escape** | `60×20 cm` Perspex arena with left threat zone & right red shelter; off-axis overhead red-light RGB | Perspective floor calibration; auto shelter dome & mirror-monitor detection; heading vector & velocity | `(x, y)` in cm, `speed_cm_s`, `heading_deg`, `distance_to_shelter_cm`, `stimulus` (`ON`/`OFF`) | [`assays/looming/`](assays/looming/README.md) · [`spec.md`](assays/looming/spec.md) |
 | **6. Mouse-Cricket Predation** | `45×38 cm` arena with varied crops & reflective Perspex walls; overhead off-axis camera | Auto 3D pinhole + scale-invariant detection (`p95` bg); 4-cue circular heading + nose; jump-tolerant cricket Viterbi with mouse-head occlusion | Mouse torso/nose & cricket `(x, y)` in cm, speeds, `mouse_cricket_dist_cm`, `nose_cricket_dist_cm`, `heading_rel_cricket_deg`, `cricket_tracking_state` | [`assays/predation/`](assays/predation/README.md) · [`spec.md`](assays/predation/spec.md) |
+| **7. Larval Zebrafish Rheotaxis** | Flow chamber (`~29 mm` wide, woven front/back mesh, static 0–10 s → flow 10–20 s); `500 fps` overhead mono (`0.0313253 mm/px`) | Auto wall & mesh calibration; dual static/flow `p90` bg + meniscus removal; bilateral eye-pair lock with soft wall margin & reflection rejection; 72-bin Global Heading Viterbi; wave-invariant 9-pt tail midline | `(head_x_mm, head_y_mm)`, eyes, `heading_rel_flow_deg`, `tail_0..8` `(x, y)`, `tail_length_mm`, `tail_tip_angle_deg`, curvature, `water_flow`, state flags | [`assays/zfish_rheotaxis/`](assays/zfish_rheotaxis/README.md) · [`spec.md`](assays/zfish_rheotaxis/spec.md) |
 
-> **Video utility:** [`utils/convert_avi_to_mp4.py`](utils/convert_avi_to_mp4.py) provides batch `.avi` → compact H.264 `.mp4` conversion with post-encode frame-count and pixel-fidelity verification (see [`utils/README.md`](utils/README.md)).
+> **Repository utilities ([`utils/`](utils/README.md)):** [`convert_avi_to_mp4.py`](utils/convert_avi_to_mp4.py) provides verified batch `.avi` → H.264 `.mp4` conversion; [`review_tracked_video.py`](utils/review_tracked_video.py) exports structured `.md` + PNG contact-sheet feedback during development; and [`edit_tracked_video.py`](utils/edit_tracked_video.py) provides universal schema-adaptive manual keypoint/polyline editing with `_edited.csv` export and `_tracked.mp4` updates.
 
 ---
 
@@ -121,7 +122,7 @@ python assays/pole_descent/track_pole_descent.py path/to/video.mp4 --calibrate-o
 1. **Copy the specification template:** Duplicate [`prompts/spec_scaffold.md`](prompts/spec_scaffold.md) into `assays/<new_assay>/spec.md`.
 2. **Describe geometry & edge cases:** Specify metric dimensions, coordinate origin, illumination/stimuli, known distractors (reflections, glare, tethers), and occlusion policy.
 3. **Run the agentic synthesis loop:** Have a multimodal, code-executing LLM inspect sample frames, generate the standalone Python tracker, and self-verify `_cal_overlay.png`, `_spotcheck.png`, and session-wide jump/RMSE checks.
-4. **Review & freeze:** Provide timestamped feedback on any remaining edge cases, confirm zero regressions on previous clips, and freeze the final script for offline deployment.
+4. **Review, iterate & freeze:** Inspect `_tracked.mp4` overlays (optionally exporting structured `.md` + PNG contact sheets with [`utils/review_tracked_video.py`](utils/review_tracked_video.py)), confirm zero regressions on previous clips, freeze the final script for offline deployment, and optionally apply rare post-hoc manual fixes via [`utils/edit_tracked_video.py`](utils/edit_tracked_video.py).
 
 ---
 
@@ -144,10 +145,13 @@ Spec2Track/
 │   ├── pupil/                            # Head-fixed IR pupil tracker, spec, README
 │   ├── pole_descent/                     # 3D pole-descent visual cliff tracker, spec, README
 │   ├── looming/                          # Looming-evoked escape tracker, spec, README
-│   └── predation/                        # Mouse-cricket predation tracker, spec, README
+│   ├── predation/                        # Mouse-cricket predation tracker, spec, README
+│   └── zfish_rheotaxis/                  # 500 fps zebrafish rheotaxis eye/head/tail tracker, spec, README
 ├── utils/
 │   ├── README.md
-│   └── convert_avi_to_mp4.py             # Verified batch AVI -> H.264 MP4 converter
+│   ├── convert_avi_to_mp4.py             # Verified batch AVI -> H.264 MP4 converter
+│   ├── review_tracked_video.py           # Interactive tracked-video QC reviewer & .md/PNG exporter
+│   └── edit_tracked_video.py             # Behavior-adaptive manual CSV/MP4 trajectory & tail editor
 └── envs/
     ├── README.md
     ├── environment-core.yml              # Full Conda spec for tracking & benchmarking
@@ -160,7 +164,7 @@ Spec2Track/
 
 This repository accompanies an upcoming methods manuscript evaluating **Spec2Track** across multi-animal validation benchmarks, prompt-ablation trials (short vs. structured specifications and feedback turns), and independent-operator CPU reproducibility. Planned additions include:
 
-- Cross-species assay pipelines (dunnart predation, larval & adult zebrafish optokinetic response).
+- Additional cross-species assay pipelines (dunnart predation, larval & adult zebrafish optokinetic response / visual prey capture).
 - Sealed benchmark scoring, human inter-rater annotations, and DeepLabCut / SuperAnimal / classical-baseline comparison notebooks.
 
 *Citation details will be added here upon preprint/publication release.*
