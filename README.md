@@ -36,7 +36,7 @@ Quantitative behavioral analysis often forces labs into an awkward trade-off:
 | **Human Involvement** | Defines geometry/readout; reviews overlays via timestamped feedback | Launches GUI or CLI; checks terminal QC summary & spot-checks |
 | **Manual Frame Labels** | **Zero** (no supervised keypoint/mask training set) | **None** |
 | **Compute & Cost** | Agent session + local Python sandbox (one-time per assay) | Local CPU (`opencv-python`, `numpy`, `scipy`, `pandas`, `matplotlib`, `pillow`) |
-| **Primary Outputs** | Frozen `track_<assay>.py` + verified QC benchmarks | `<stem>_tracked.csv`, `<stem>_tracked.mp4`, `_tracking_cache/` QC & figures |
+| **Primary Outputs** | Frozen `track_<assay>.py` + verified QC benchmarks | `<stem>_tracked.csv`, `<stem>_tracked.mp4`, `_tracking_cache/` QC overlays & grids |
 
 For a deeper breakdown of the calibration math, temporal background models, Viterbi trajectory solvers, and positioning relative to existing tools, see [**Architecture & Design**](docs/architecture.md) and the [**Scientist Workflow Guide**](docs/workflow_guide.md).
 
@@ -50,8 +50,8 @@ All five assay pipelines below were developed from the specifications archived i
 
 | Assay | Arena / Viewpoint | Calibration & Key Mechanisms | Primary Readouts | Pipeline & Docs |
 |---|---|---|---|---|
-| **1. H-Box Foraging** | 3-zone arena (`20×20` refuge, `35×5` corridor, `15×15` feeder, `35 cm` walls); overhead wide-angle IR | 21-point 3D pinhole + radial distortion; auto `±30 px` camera-shift alignment; Viterbi wall-occlusion bridging | `(x, y)` in cm, compartment (`refuge`/`corridor`/`feeding_zone`), `visible_light`, Dark/Light occupancy | [`assays/h_box/`](assays/h_box/README.md) · [`spec.md`](assays/h_box/spec.md) |
-| **2. Open-Field Spotlight** | `50×50×50 cm` arena with lower-right spotlight; overhead wide-angle IR | Glare-robust `soft_l1` Sobel floor calibration; auto spotlight circle fit; epoch-aware `p90` drift correction | `(x, y)` in cm, `visible_light`, light-cone occupancy fraction, distance CDFs | [`assays/open_field/`](assays/open_field/README.md) · [`spec.md`](assays/open_field/spec.md) |
+| **1. H-Box Foraging** | 3-zone arena (`20×20` refuge, `35×5` corridor, `15×15` feeder, `35 cm` walls); overhead wide-angle IR | 21-point 3D pinhole + radial distortion; auto `±30 px` camera-shift alignment; Viterbi wall-occlusion bridging | `(x, y)` in cm, compartment (`refuge`/`corridor`/`feeding_zone`), `visible_light`, `tracking_state` | [`assays/h_box/`](assays/h_box/README.md) · [`spec.md`](assays/h_box/spec.md) |
+| **2. Open-Field Spotlight** | `50×50×50 cm` arena with lower-right spotlight; overhead wide-angle IR | Glare-robust `soft_l1` Sobel floor calibration; auto spotlight circle fit; epoch-aware `p90` drift correction | `(x, y)` in cm, `visible_light`, `tracking_state`, fitted spotlight geometry | [`assays/open_field/`](assays/open_field/README.md) · [`spec.md`](assays/open_field/spec.md) |
 | **3. Head-Fixed Pupil** | Close-up side macro IR camera (left/right eye, varying angle & contrast) | Dual-band iris/cornea ROI; radial-gradient + glint-excluded RANSAC ellipse fit; non-interpolated blink masking | `pupil_diam_px`, ellipse axes/center, `tracking_state` (`visible`/`blink`), brightness-derived `visible_light` | [`assays/pupil/`](assays/pupil/README.md) · [`spec.md`](assays/pupil/spec.md) |
 | **4. Pole Descent Visual Cliff** | `32×32 in` (`81.28×81.28 cm`) checkerboard box + vertical pole & cone; tilted overhead RGB | Automatic checkerboard corner detection (`CB_RMSE < 0.5 px`); 3D pose & shallow-quadrant ID; overhead light-glare rejection | `(x, y, z)` in cm, `angle_to_shallow_deg`, `region` (`pole`/`cone`/`surface`), `quadrant` (`shallow`/`deep`) | [`assays/pole_descent/`](assays/pole_descent/README.md) · [`spec.md`](assays/pole_descent/spec.md) |
 | **5. Looming Escape** | `60×20 cm` Perspex arena with left threat zone & right red shelter; off-axis overhead red-light RGB | Perspective floor calibration; auto shelter dome & mirror-monitor detection; heading vector & velocity | `(x, y)` in cm, `speed_cm_s`, `heading_deg`, `distance_to_shelter_cm`, `stimulus` (`ON`/`OFF`) | [`assays/looming/`](assays/looming/README.md) · [`spec.md`](assays/looming/spec.md) |
@@ -62,7 +62,7 @@ All five assay pipelines below were developed from the specifications archived i
 
 ## Installation
 
-All frozen tracking and analysis scripts run on **CPU only** using a lightweight 6-package stack (`opencv-python`, `numpy`, `scipy`, `pandas`, `matplotlib`, `pillow`).
+All frozen tracking scripts run on **CPU only** using a lightweight 6-package stack (`opencv-python`, `numpy`, `scipy`, `pandas`, `matplotlib`, `pillow`).
 
 ### Option 1: Minimal `pip` Virtual Environment (Recommended for Deployment)
 
@@ -104,8 +104,8 @@ python assays/h_box/track_hbox.py path/to/hbox_videos --workers 2 --skip-existin
 # 2. Fast CSV + QC export without rendering full _tracked.mp4 movies
 python assays/open_field/track_openfield.py path/to/OpenField_concatenated.mp4 --no-video
 
-# 3. Generate spatial occupancy heatmaps & summary figures
-python assays/open_field/analyze_openfield.py path/to/OpenField_concatenated_tracked.csv --no-gui
+# 3. Run calibration & _cal_overlay.png verification only
+python assays/pole_descent/track_pole_descent.py path/to/video.mp4 --calibrate-only
 ```
 
 ### Typical Outputs per Video
@@ -138,8 +138,8 @@ Spec2Track/
 │   ├── README.md                         # Overview of specification-driven synthesis
 │   └── spec_scaffold.md                  # Reusable 8-part assay specification template
 ├── assays/
-│   ├── h_box/                            # H-Box tracker, analyzer, ref background, spec, README
-│   ├── open_field/                       # Chunk concatenator, tracker, analyzer, spec, README
+│   ├── h_box/                            # H-Box tracker, ref background, spec, README
+│   ├── open_field/                       # Chunk concatenator, tracker, spec, README
 │   ├── pupil/                            # Head-fixed IR pupil tracker, spec, README
 │   ├── pole_descent/                     # 3D pole-descent visual cliff tracker, spec, README
 │   └── looming/                          # Looming-evoked escape tracker, spec, README
@@ -148,7 +148,7 @@ Spec2Track/
 │   └── convert_avi_to_mp4.py             # Verified batch AVI -> H.264 MP4 converter
 └── envs/
     ├── README.md
-    ├── environment-core.yml              # Full Conda spec for tracking & manuscript analysis
+    ├── environment-core.yml              # Full Conda spec for tracking & benchmarking
     └── requirements-tracker-minimal.txt  # Minimal pinned CPU runtime list
 ```
 

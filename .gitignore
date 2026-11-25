@@ -16,8 +16,6 @@
 *.pickle
 *.pkl
 *_tracked.csv
-*_occupancy_summary.csv
-combined_occupancy_summary.csv
 _tracking_cache/
 
 # Python / Jupyter / OS / Secrets

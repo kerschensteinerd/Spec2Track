@@ -1,19 +1,16 @@
 # H-Box Dark/Light Foraging & Avoidance (`assays/h_box/`)
 
-Standalone CPU tracking (`track_hbox.py`) and compartment occupancy analysis (`analyze_hbox.py`) for mice navigating a three-compartment H-Box arena under infrared (IR) illumination with intermittent visible light in the corridor and feeding zone.
+Standalone CPU tracker (`track_hbox.py`) for mice navigating a three-compartment H-Box arena under infrared (IR) illumination with intermittent visible light in the corridor and feeding zone.
 
 - **Specification:** [`spec.md`](spec.md)
-- **Scripts:** [`track_hbox.py`](track_hbox.py) · [`analyze_hbox.py`](analyze_hbox.py) · [`hbox_reference_bg.png`](hbox_reference_bg.png) *(keep `hbox_reference_bg.png` in the same folder as `track_hbox.py`)*
+- **Files:** [`track_hbox.py`](track_hbox.py) · [`hbox_reference_bg.png`](hbox_reference_bg.png) *(keep `hbox_reference_bg.png` in the same folder as `track_hbox.py`)*
 
 ---
 
-## Example Outputs
+## Example Output
 
 ### Synchronized Dual-Panel Verification Frame
 ![H-Box Verification Frame](../../docs/images/h_box_example.png)
-
-### Dark vs. Light Compartment Occupancy & Spatial Heatmap
-![H-Box Occupancy Analysis](../../docs/images/h_box_analysis.png)
 
 ---
 
@@ -31,7 +28,6 @@ Standalone CPU tracking (`track_hbox.py`) and compartment occupancy analysis (`a
 ### Interactive GUI
 ```bash
 python assays/h_box/track_hbox.py
-python assays/h_box/analyze_hbox.py
 ```
 
 ### Headless CLI
@@ -41,13 +37,9 @@ python assays/h_box/track_hbox.py path/to/hbox_videos --workers 2 --skip-existin
 
 # Fast CSV + QC export only (skip _tracked.mp4 rendering)
 python assays/h_box/track_hbox.py path/to/recording.avi --no-video
-
-# Generate occupancy heatmaps & compartment summaries from tracked CSVs
-python assays/h_box/analyze_hbox.py path/to/hbox_videos --no-gui
 ```
 
-Key `track_hbox.py` flags: `--output-dir`, `--cache-dir`, `--ref-bg`, `--no-align`, `--no-video`, `--workers`, `--skip-existing`, `--extract-only`, `--solve-only`, `--render-only`, `--verify-cal`, `--gui`, `--no-gui`.  
-Key `analyze_hbox.py` flags: `--output-dir`, `--bin-size` (default `0.5` cm), `--sigma` (default `1.0` cm), `--exclude-occluded`, `--dpi` (default `300`), `--show`, `--gui`, `--no-gui`.
+Key `track_hbox.py` flags: `--output-dir`, `--cache-dir`, `--ref-bg`, `--no-align`, `--no-video`, `--workers`, `--skip-existing`, `--extract-only`, `--solve-only`, `--render-only`, `--verify-cal`, `--gui`, `--no-gui`.
 
 ---
 

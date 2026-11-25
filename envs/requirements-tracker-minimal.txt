@@ -1,5 +1,5 @@
-# Minimal pinned dependencies for standalone H-Box and Open-Field tracking/analysis
-# scripts (Figure 4 operator reproducibility; extracted from verified `behavior_tracking` env).
+# Minimal pinned dependencies for Spec2Track standalone tracking scripts
+# (operator CPU deployment; zero LLM/API calls required).
 
 opencv-python==5.1.0.95
 numpy==2.5.5

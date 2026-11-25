@@ -1,10 +1,10 @@
 # Python & Conda Environments (`envs/`)
 
-Spec2Track separates **lightweight runtime deployment** (running frozen scripts on any lab CPU) from **development & manuscript analysis**.
+Spec2Track separates **lightweight runtime deployment** (running frozen tracking scripts on any lab CPU) from **development & benchmarking**.
 
 ## 1. Minimal CPU Runtime (`requirements.txt` / `requirements-tracker-minimal.txt`)
 
-All frozen tracking and analysis scripts (`track_*.py`, `analyze_*.py`, `concat_openfield_chunks.py`) depend on just six scientific Python packages (with zero LLM or GPU dependencies):
+All frozen tracking scripts (`track_*.py`, `concat_openfield_chunks.py`) depend on just six scientific Python packages (with zero LLM or GPU dependencies):
 
 - `opencv-python`
 - `numpy`
@@ -25,7 +25,7 @@ pip install -r envs/requirements-tracker-minimal.txt
 
 ## 2. Full Core Conda Environment (`environment-core.yml`)
 
-For running the trackers, `tkinter` GUIs, `ffmpeg`-backed video conversion, DeepLabCut/Parquet readers, and statistical manuscript analysis notebooks:
+For running the trackers, `tkinter` GUIs, `ffmpeg`-backed video conversion, DeepLabCut/Parquet readers, and benchmarking scripts:
 
 ```bash
 conda env create -f envs/environment-core.yml
