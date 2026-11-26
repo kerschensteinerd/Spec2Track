@@ -1,4 +1,4 @@
-# Looming-Evoked Escape (`assays/looming/`)
+# Looming-Evoked Escape (`assays/mice/looming/`)
 
 Standalone CPU tracker (`track_looming.py`) for overhead off-axis recordings of mice escaping looming visual stimuli in a `60 × 20 cm` Perspex arena under red room illumination.
 
@@ -10,10 +10,10 @@ Standalone CPU tracker (`track_looming.py`) for overhead off-axis recordings of 
 ## Example Outputs
 
 ### Above-Below Verification Frame (Raw View + Rectified Schematic)
-![Looming Verification Frame](../../docs/images/looming_example.png)
+![Looming Verification Frame](../../../docs/images/looming_example.png)
 
 ### Perspective Floor Calibration, Shelter & Mirror Detection (`_cal_overlay.png`)
-![Looming Calibration Overlay](../../docs/images/looming_cal_overlay.png)
+![Looming Calibration Overlay](../../../docs/images/looming_cal_overlay.png)
 
 ---
 
@@ -30,16 +30,16 @@ Standalone CPU tracker (`track_looming.py`) for overhead off-axis recordings of 
 
 ### Interactive GUI
 ```bash
-python assays/looming/track_looming.py
+python assays/mice/looming/track_looming.py
 ```
 
 ### Headless CLI
 ```bash
 # Track a single video or folder of videos
-python assays/looming/track_looming.py path/to/looming_videos --workers 2 --skip-existing
+python assays/mice/looming/track_looming.py path/to/looming_videos --workers 2 --skip-existing
 
 # Fast CSV + QC export without full _tracked.mp4 rendering
-python assays/looming/track_looming.py path/to/video.mp4 --no-video
+python assays/mice/looming/track_looming.py path/to/video.mp4 --no-video
 ```
 
 Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.

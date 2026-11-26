@@ -1,4 +1,4 @@
-# Pole Descent Visual Cliff Task (`assays/pole_descent/`)
+# Pole Descent Visual Cliff Task (`assays/mice/pole_descent/`)
 
 Standalone 3D CPU tracker (`track_pole_descent.py`) for the Pole Descent Visual Cliff Task (PDCT), recovering metric `(x, y, z)` coordinates, depth-indexed angular choice relative to the shallow quadrant, and quadrant assignment directly from each video's static checkerboard geometry.
 
@@ -10,10 +10,10 @@ Standalone 3D CPU tracker (`track_pole_descent.py`) for the Pole Descent Visual 
 ## Example Outputs
 
 ### Raw View & Depth-Coded Top-Down Schematic
-![Pole Descent Verification Frame](../../docs/images/pole_descent_example.png)
+![Pole Descent Verification Frame](../../../docs/images/pole_descent_example.png)
 
 ### Automatic Checkerboard 3D Calibration & Glare Mask (`_cal_overlay.png`)
-![Pole Descent Calibration Overlay](../../docs/images/pole_descent_cal_overlay.png)
+![Pole Descent Calibration Overlay](../../../docs/images/pole_descent_cal_overlay.png)
 
 ---
 
@@ -30,16 +30,16 @@ Standalone 3D CPU tracker (`track_pole_descent.py`) for the Pole Descent Visual 
 
 ### Interactive GUI
 ```bash
-python assays/pole_descent/track_pole_descent.py
+python assays/mice/pole_descent/track_pole_descent.py
 ```
 
 ### Headless CLI
 ```bash
 # Track a single video or folder of videos
-python assays/pole_descent/track_pole_descent.py path/to/pole_descent_videos --workers 2 --skip-existing
+python assays/mice/pole_descent/track_pole_descent.py path/to/pole_descent_videos --workers 2 --skip-existing
 
 # Run calibration & _cal_overlay.png check only
-python assays/pole_descent/track_pole_descent.py path/to/video.mp4 --calibrate-only
+python assays/mice/pole_descent/track_pole_descent.py path/to/video.mp4 --calibrate-only
 ```
 
 Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.

@@ -109,7 +109,7 @@ ASSAY_PRESETS: "OrderedDict[str, AssayProfile]" = OrderedDict(
             "zfish_larva",
             AssayProfile(
                 assay_id="zfish_larva",
-                label="Zebrafish Larva (Eyes + Tail)",
+                label="Zebrafish Larval OKR & Tail",
                 tracked_structures=["Left Eye", "Right Eye", "Head", "Tail (9 pts)"],
                 quick_tags=[
                     "Left Eye",
@@ -144,7 +144,7 @@ ASSAY_PRESETS: "OrderedDict[str, AssayProfile]" = OrderedDict(
             "zfish_adult",
             AssayProfile(
                 assay_id="zfish_adult",
-                label="Adult Zebrafish (Head + Eyes)",
+                label="Zebrafish Adult OKR (Head & Eyes)",
                 tracked_structures=["Head (3-DOF)", "Left Eye", "Right Eye"],
                 quick_tags=[
                     "Head Pose",

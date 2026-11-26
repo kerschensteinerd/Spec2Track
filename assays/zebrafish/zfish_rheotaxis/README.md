@@ -1,4 +1,4 @@
-# Larval Zebrafish Rheotaxis (`assays/zfish_rheotaxis/`)
+# Larval Zebrafish Rheotaxis (`assays/zebrafish/zfish_rheotaxis/`)
 
 Standalone CPU tracker (`track_zfish_rheotaxis.py`) for `500 fps` overhead monochrome recordings (`0.0313253 mm/px`) of free-swimming larval zebrafish (`~3–4 mm`) in a rectangular flow chamber (`0–10 s` static baseline, `10–20 s` unidirectional top-to-bottom laminar water flow).
 
@@ -10,10 +10,10 @@ Standalone CPU tracker (`track_zfish_rheotaxis.py`) for `500 fps` overhead monoc
 ## Example Outputs
 
 ### Side-by-Side Verification Frame (Arena Overview + `2.0×` Zoomed Head/Eyes/Tail)
-![Zebrafish Rheotaxis Verification Frame](../../docs/images/zfish_rheotaxis_example.png)
+![Zebrafish Rheotaxis Verification Frame](../../../docs/images/zfish_rheotaxis_example.png)
 
 ### Chamber Wall, Woven Mesh & Static-vs-Flow Meniscus Calibration (`_cal_overlay.png`)
-![Zebrafish Rheotaxis Calibration Overlay](../../docs/images/zfish_rheotaxis_cal_overlay.png)
+![Zebrafish Rheotaxis Calibration Overlay](../../../docs/images/zfish_rheotaxis_cal_overlay.png)
 
 ---
 
@@ -32,19 +32,19 @@ Standalone CPU tracker (`track_zfish_rheotaxis.py`) for `500 fps` overhead monoc
 
 ### Interactive GUI
 ```bash
-python assays/zfish_rheotaxis/track_zfish_rheotaxis.py
+python assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py
 ```
 
 ### Headless CLI
 ```bash
 # Track a single video or folder of videos in parallel
-python assays/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/rheotaxis_videos --workers 3 --skip-existing
+python assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/rheotaxis_videos --workers 3 --skip-existing
 
 # Render at full 500 Hz stride (or customize verification stride/fps)
-python assays/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/video.avi --video-stride 1 --video-fps 50
+python assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/video.avi --video-stride 1 --video-fps 50
 
 # Re-render MP4 + QC plots directly from an edited CSV without re-tracking
-python assays/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/video.avi --from-csv
+python assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/video.avi --from-csv
 ```
 
 Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride` (default `4`), `--video-fps` (default `50`), `--gui`, `--no-gui`.

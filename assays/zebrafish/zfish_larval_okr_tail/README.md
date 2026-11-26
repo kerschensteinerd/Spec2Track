@@ -1,19 +1,19 @@
-# Agarose-Embedded Larval Zebrafish Eyes & Tail (`assays/zfish_larva/`)
+# Agarose-Embedded Larval Zebrafish OKR & Tail Tracking (`assays/zebrafish/zfish_larval_okr_tail/`)
 
-Standalone CPU tracker (`track_zfish_larva.py`) for overhead monochrome brightfield recordings (`.avi`) of agarose-embedded larval zebrafish with head/eyes free and stationary overall body position across varying camera magnifications, orientations, optical focus, stage/holder flex, striations, and partial tail shadows.
+Standalone CPU tracker (`track_zfish_larval_okr_tail.py`) for overhead monochrome brightfield recordings (`.avi`) of agarose-embedded larval zebrafish with head/eyes free and stationary overall body position across varying camera magnifications, orientations, optical focus, stage/holder flex, striations, and partial tail shadows.
 
 - **Specification:** [`spec.md`](spec.md)
-- **Script:** [`track_zfish_larva.py`](track_zfish_larva.py)
+- **Script:** [`track_zfish_larval_okr_tail.py`](track_zfish_larval_okr_tail.py)
 
 ---
 
 ## Example Outputs
 
 ### Side-by-Side Verification Frame (Full View + Zoomed Eye Ellipses/Poles)
-![Larval Zebrafish Verification Frame](../../docs/images/zfish_larva_example.png)
+![Larval Zebrafish Verification Frame](../../../docs/images/zfish_larval_okr_tail_example.png)
 
 ### Calibration Overlay (`_cal_overlay.png`)
-![Larval Zebrafish Calibration Overlay](../../docs/images/zfish_larva_cal_overlay.png)
+![Larval Zebrafish Calibration Overlay](../../../docs/images/zfish_larval_okr_tail_cal_overlay.png)
 
 ---
 
@@ -29,16 +29,16 @@ Standalone CPU tracker (`track_zfish_larva.py`) for overhead monochrome brightfi
 
 ### Interactive GUI
 ```bash
-python assays/zfish_larva/track_zfish_larva.py
+python assays/zebrafish/zfish_larval_okr_tail/track_zfish_larval_okr_tail.py
 ```
 
 ### Headless CLI
 ```bash
 # Process raw .avi files across multiple workers (automatically ignores companion .mp4 / *DLC* files)
-python assays/zfish_larva/track_zfish_larva.py path/to/zfish_larva_videos --workers 3 --skip-existing
+python assays/zebrafish/zfish_larval_okr_tail/track_zfish_larval_okr_tail.py path/to/zfish_larva_videos --workers 3 --skip-existing
 
 # Re-render MP4 + QC plots directly from an edited CSV without re-tracking
-python assays/zfish_larva/track_zfish_larva.py path/to/video.avi --from-csv
+python assays/zebrafish/zfish_larval_okr_tail/track_zfish_larval_okr_tail.py path/to/video.avi --from-csv
 ```
 
 Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride`, `--video-fps`, `--gui`, `--no-gui`.

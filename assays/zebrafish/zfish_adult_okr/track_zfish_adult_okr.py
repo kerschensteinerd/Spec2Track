@@ -179,23 +179,30 @@ def canon_to_img_xy(
 # Session Calibration Data Container
 # ---------------------------------------------------------------------------
 class EyeModel:
-    """Calibrated anatomical eye geometry in head-stabilized coordinates (IOD = STAB_IOD)."""
+    """Calibrated asymmetric elliptical eyeball geometry in head-stabilized coordinates (warp IOD = STAB_IOD)."""
 
     def __init__(
         self,
         name: str,
         cx_s: float,
         cy_s: float,
-        semi_major_s: float,
-        semi_minor_s: float,
+        radius_s: float,
         theta0_rel_head_rad: float,
         sign_lat: float,
+        semi_minor_s: Optional[float] = None,
+        cornea_minor_s: Optional[float] = None,
+        chord_dx_s: float = 0.0,
+        chord_dy_s: float = 0.0,
     ) -> None:
         self.name = name
         self.cx_s = cx_s
         self.cy_s = cy_s
-        self.semi_major_s = semi_major_s
-        self.semi_minor_s = semi_minor_s
+        self.radius_s = radius_s
+        self.semi_major_s = radius_s
+        self.semi_minor_s = float(semi_minor_s) if semi_minor_s is not None else 0.62 * radius_s
+        self.cornea_minor_s = float(cornea_minor_s) if cornea_minor_s is not None else 0.58 * self.semi_minor_s
+        self.chord_dx_s = float(chord_dx_s)
+        self.chord_dy_s = float(chord_dy_s)
         self.theta0_rel_head_rad = theta0_rel_head_rad
         self.sign_lat = sign_lat  # -1 for left eye (-x in stab), +1 for right eye (+x in stab)
 
@@ -223,6 +230,7 @@ class SessionCalibration:
         head_x0_c: float,
         head_y0_c: float,
         head_ang0_img_rad: float,
+        warp_iod_px: float,
         iod_px: float,
         left_x0_c: float,
         left_y0_c: float,
@@ -251,6 +259,7 @@ class SessionCalibration:
         self.head_x0_c = head_x0_c
         self.head_y0_c = head_y0_c
         self.head_ang0_img_rad = head_ang0_img_rad
+        self.warp_iod_px = warp_iod_px
         self.iod_px = iod_px
         self.left_x0_c = left_x0_c
         self.left_y0_c = left_y0_c
@@ -689,20 +698,19 @@ def _track_head_pose(
         borderMode=cv2.BORDER_REPLICATE,
     )
 
-    # Rigid cranium/snout mask excluding both eyes (generously), barbels, and posterior opercular gill flaps
+    # Rigid cranium/snout mask preserving central forehead bridge while excluding protruding eyeballs, barbels, and gills
     yy, xx = np.mgrid[0:HEAD_TPL_H, 0:HEAD_TPL_W].astype(np.float32)
     mask = np.zeros((HEAD_TPL_H, HEAD_TPL_W), dtype=np.uint8)
     mask[(((xx - HEAD_TPL_CX) / 86.0) ** 2 + ((yy - (HEAD_TPL_CY + 8.0)) / 98.0) ** 2) <= 1.0] = 255
-    smin_w = 0.24 * HEAD_WORK_IOD
-    smaj_w = 0.34 * HEAD_WORK_IOD
-    for ex_t in (HEAD_TPL_CX - 0.5 * HEAD_WORK_IOD, HEAD_TPL_CX + 0.5 * HEAD_WORK_IOD):
-        mask[(((xx - ex_t) / (smin_w * 1.75)) ** 2 + ((yy - HEAD_TPL_CY) / (smaj_w * 1.55)) ** 2) <= 1.0] = 0
+    for ex_t in (HEAD_TPL_CX - 0.50 * HEAD_WORK_IOD, HEAD_TPL_CX + 0.50 * HEAD_WORK_IOD):
+        mask[(((xx - ex_t) / 40.3) ** 2 + ((yy - HEAD_TPL_CY) / 50.6) ** 2) <= 1.0] = 0
+    mask[(np.abs(xx - HEAD_TPL_CX) > 0.36 * HEAD_WORK_IOD) & (np.abs(yy - HEAD_TPL_CY) <= 0.48 * HEAD_WORK_IOD)] = 0
     mask[yy < (HEAD_TPL_CY - 92.0)] = 0
     mask[(yy > (HEAD_TPL_CY + 45.0)) & (np.abs(xx - HEAD_TPL_CX) > 42.0)] = 0
 
-    # Band-pass feature: invariant to smooth spotlight ramps while retaining soft-focus cranial contour
+    # Zero-DC band-pass feature: invariant to smooth spotlight ramps while retaining soft-focus cranial contour
     def feat(im: np.ndarray) -> np.ndarray:
-        return cv2.GaussianBlur(im, (0, 0), sigmaX=1.2) - 0.90 * cv2.GaussianBlur(im, (0, 0), sigmaX=16.0)
+        return cv2.GaussianBlur(im, (0, 0), sigmaX=1.2) - cv2.GaussianBlur(im, (0, 0), sigmaX=18.0)
 
     tpl_f = feat(tpl)
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 1.5e-4)
@@ -776,9 +784,9 @@ def _track_head_pose(
                 break
             M_cand = compose_M(M_now, dM)
             cc_cand = _patch_zncc(cur_sm, M_cand)
-            if cc_cand >= cc_best - 0.005:
+            if cc_cand > cc_best + 1e-4:
                 M_now = M_cand
-                cc_best = max(float(cc), cc_cand)
+                cc_best = cc_cand
             else:
                 break
             if math.hypot(float(dM[0, 2]), float(dM[1, 2])) < 0.6 and abs(math.atan2(float(dM[1, 0]), float(dM[0, 0]))) < 0.006:
@@ -797,18 +805,15 @@ def _track_head_pose(
             need_relock = True
             continue
         cur_sm = cv2.resize(arr_canon[t], (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32)
-        if need_relock:
-            _, (rx_g, ry_g, ra_g) = global_relock(cur_sm)
-            M_cur = pose_to_M(rx_g, ry_g, ra_g)
-            need_relock = False
 
         cc, M_try = ecc_step(cur_sm, M_cur)
-        if cc < 0.62:
+        if need_relock or cc < 0.65:
             _, (rx_g, ry_g, ra_g) = global_relock(cur_sm)
             M_g = pose_to_M(rx_g, ry_g, ra_g)
             cc2, M_g2 = ecc_step(cur_sm, M_g)
             if cc2 > cc + 0.03:
                 cc, M_try = cc2, M_g2
+        need_relock = False
 
         if cc >= 0.54:
             M_cur = M_try
@@ -886,49 +891,201 @@ def _build_head_stabilized_summary(
 
     stack = np.stack(warps, axis=0)
     med_stab = np.median(stack, axis=0).astype(np.float32)
-    eye_motion = (np.percentile(stack, 95, axis=0) - np.percentile(stack, 5, axis=0)).astype(np.float32)
+    # High-pass each warped frame before range estimation so spotlight shifts across struggles do not look like motion
+    stack_hp = np.stack([w - cv2.GaussianBlur(w, (0, 0), 22.0) for w in warps], axis=0)
+    eye_motion = (np.percentile(stack_hp, 95, axis=0) - np.percentile(stack_hp, 5, axis=0)).astype(np.float32)
     return med_stab, eye_motion, samp
 
 
-def _fit_baseline_eye_axis_stab(
+def _refine_head_symmetry(
+    ref_med: np.ndarray,
+    hx0: float,
+    hy0: float,
+    ang0_img_rad: float,
+    iod0: float,
+) -> Tuple[float, float, float]:
+    """Refine head sagittal midline offset & tilt via bilateral mirror ZNCC of cranial DoG features."""
+    W_s, H_s = 360, 360
+    CX_s, CY_s = 180.0, 190.0
+    inv_s = iod0 / STAB_IOD
+
+    def _warp_s(hx: float, hy: float, ang: float) -> np.ndarray:
+        ca, sa = math.cos(ang), math.sin(ang)
+        a00, a01 = -sa * inv_s, -ca * inv_s
+        a10, a11 = ca * inv_s, -sa * inv_s
+        M = np.array(
+            [[a00, a01, hx - a00 * CX_s - a01 * CY_s], [a10, a11, hy - a10 * CX_s - a11 * CY_s]],
+            dtype=np.float32,
+        )
+        return cv2.warpAffine(
+            ref_med, M, (W_s, H_s), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE
+        ).astype(np.float32)
+
+    best_sc = -1e9
+    best_du, best_da = 0.0, 0.0
+    for step_a, rng_a, step_u, rng_u in ((2.0, 12.0, 4.0, 40.0), (0.5, 2.5, 1.0, 5.0)):
+        b_da0, b_du0 = best_da, best_du
+        for da_deg in np.arange(b_da0 - rng_a, b_da0 + rng_a + 1e-6, step_a):
+            w_im = _warp_s(hx0, hy0, ang0_img_rad + math.radians(float(da_deg)))
+            f = cv2.GaussianBlur(w_im, (0, 0), 2.0) - cv2.GaussianBlur(w_im, (0, 0), 26.0)
+            for du in np.arange(b_du0 - rng_u, b_du0 + rng_u + 1e-6, step_u):
+                xc = int(round(CX_s + float(du)))
+                hw = min(125, xc - 4, W_s - 4 - xc)
+                if hw < 70:
+                    continue
+                y0, y1 = int(CY_s - 130), int(CY_s + 60)
+                L_h = f[y0:y1, xc - hw : xc]
+                R_h = f[y0:y1, xc : xc + hw][:, ::-1]
+                lv = L_h - float(L_h.mean())
+                rv = R_h - float(R_h.mean())
+                sc = float(np.dot(lv.ravel(), rv.ravel()) / (np.linalg.norm(lv) * np.linalg.norm(rv) + 1e-8))
+                if sc > best_sc:
+                    best_sc = sc
+                    best_du = float(du)
+                    best_da = float(da_deg)
+
+    ang_new = wrap_rad_pm_pi(ang0_img_rad + math.radians(best_da))
+    ca1, sa1 = math.cos(ang_new), math.sin(ang_new)
+    hx_new = hx0 + best_du * inv_s * (-sa1)
+    hy_new = hy0 + best_du * inv_s * ca1
+    return hx_new, hy_new, ang_new
+
+
+def _calibrate_symmetric_eyeballs(
     med_stab: np.ndarray,
-    cx_s: float,
-    cy_s: float,
-    semi_maj: float,
-    semi_min: float,
-    sign_lat: float,
-) -> float:
-    """Estimate mild baseline anatomical eye orientation relative to head axis (bounded within +-18 deg)."""
-    pr = int(round(max(semi_maj, semi_min) * 1.15))
-    patch = cv2.getRectSubPix(med_stab, (2 * pr + 1, 2 * pr + 1), (float(cx_s), float(cy_s)))
-    yy, xx = np.mgrid[-pr : pr + 1, -pr : pr + 1].astype(np.float64)
-    in_e = (((xx / semi_min) ** 2 + (yy / semi_maj) ** 2) <= 1.0) & (sign_lat * xx >= -0.70 * semi_min)
-    vals = patch[in_e]
-    if vals.size < 30:
-        return 0.0
-    thr = float(np.percentile(vals, 35))
-    sel = in_e & (patch <= thr)
-    ys_b, xs_b = np.where(sel)
-    if len(xs_b) < 20:
-        return 0.0
-    dx = xs_b.astype(np.float64) - pr
-    dy = ys_b.astype(np.float64) - pr
-    uxx = float((dx * dx).mean())
-    uyy = float((dy * dy).mean())
-    uxy = float((dx * dy).mean())
-    # Major axis angle relative to UP (0, -1), where + is CCW (dx < 0 when dy < 0):
-    # eigenvector of largest eigenvalue
-    ang_img = 0.5 * math.atan2(2.0 * uxy, uxx - uyy)
-    # Two opposite directions; pick the one pointing upward (sin(ang_img) < 0)
-    if math.sin(ang_img) > 0:
-        ang_img -= math.pi
-    # Relative to UP (-pi/2): positive CCW means ang_img = -pi/2 - theta_ccw => theta_ccw = -pi/2 - ang_img
-    theta_ccw = wrap_rad_pm_pi(-0.5 * math.pi - ang_img)
-    return float(np.clip(theta_ccw, -math.radians(18.0), math.radians(18.0)))
+    eye_motion: np.ndarray,
+) -> Tuple[float, float, float, float]:
+    """Locate bilaterally symmetric eye pivots (STAB_CX +- d_eye, y_eye) and RPE half-ellipse (a_eye, b_rpe)."""
+    a_eye = 0.31 * STAB_IOD  # 49.6 px A-P semi-major along iris/pupil chord
+    b_rpe = 0.62 * a_eye     # 30.8 px M-L medial dark-RPE half-ellipse semi-minor
+    yy, xx = np.mgrid[-58:59, -58:59].astype(np.float32)
+    rho = np.hypot(xx / b_rpe, yy / a_eye)
+
+    d_m = cv2.GaussianBlur(med_stab, (0, 0), 36.0) - cv2.GaussianBlur(med_stab, (0, 0), 2.0)
+    g_m = _grad_mag(cv2.GaussianBlur(med_stab, (0, 0), 1.5))
+
+    y_lo = max(62, int(round(STAB_CY - 22)))
+    y_hi = min(STAB_H - 62, int(round(STAB_CY + 22)))
+    mot_roi = eye_motion[y_lo:y_hi, int(STAB_CX - 140) : int(STAB_CX + 140)]
+    has_motion = mot_roi.size > 0 and float(np.percentile(mot_roi, 98)) > 10.0
+
+    best_sc = -1e9
+    best_pair = (91.0, STAB_CY)
+    for ye in range(y_lo, y_hi + 1, 2):
+        for de in range(84, 97, 2):
+            sc_tot = 0.0
+            for s_lat in (-1.0, +1.0):
+                cx = STAB_CX + s_lat * float(de)
+                p_dk = cv2.getRectSubPix(d_m, (117, 117), (float(cx), float(ye)))
+                p_gr = cv2.getRectSubPix(g_m, (117, 117), (float(cx), float(ye)))
+                m_rt = (rho <= 0.88) & (s_lat * xx <= 0.05 * b_rpe) & (yy < 0)
+                m_rb = (rho <= 0.88) & (s_lat * xx <= 0.05 * b_rpe) & (yy > 0)
+                m_cor = (rho <= 1.05) & (s_lat * xx >= 0.20 * b_rpe)
+                m_ant = (rho >= 0.55) & (rho <= 1.10) & (yy <= -0.35 * a_eye) & (s_lat * xx >= -0.55 * b_rpe)
+                m_pos = (rho >= 0.55) & (rho <= 1.10) & (yy >= 0.35 * a_eye) & (s_lat * xx >= -0.55 * b_rpe)
+                rt = float(p_dk[m_rt].mean())
+                rb = float(p_dk[m_rb].mean())
+                g_bal = math.sqrt(max(0.0, float(p_gr[m_ant].mean())) * max(0.0, float(p_gr[m_pos].mean())))
+                sc_side = 0.95 * (0.5 * (rt + rb)) - 0.80 * abs(rt - rb) - 0.65 * float(p_dk[m_cor].mean()) + 0.55 * g_bal
+                if has_motion:
+                    p_rng = cv2.getRectSubPix(eye_motion, (117, 117), (float(cx), float(ye)))
+                    m_bal = math.sqrt(max(0.0, float(p_rng[m_ant].mean())) * max(0.0, float(p_rng[m_pos].mean())))
+                    sc_side += 1.6 * m_bal
+                sc_tot += sc_side
+            sc_tot -= 0.09 * ((float(de) - 91.0) ** 2) + 0.04 * ((float(ye) - STAB_CY) ** 2)
+            if sc_tot > best_sc:
+                best_sc = sc_tot
+                best_pair = (float(de), float(ye))
+    return best_pair[0], best_pair[1], a_eye, b_rpe
+
+
+def _fit_iris_chord_near_eye(
+    med_stab: np.ndarray,
+    cx_piv: float,
+    cy_piv: float,
+    s_lat: float,
+    a_eye: float,
+    b_rpe: float,
+) -> Tuple[float, float, float]:
+    """Fit resting straight iris/pupil chord midpoint (cx_ch, cy_ch) and optical-axis angle phi0_deg."""
+    bg = cv2.GaussianBlur(med_stab, (0, 0), 36.0)
+    sm = cv2.GaussianBlur(med_stab, (0, 0), 1.5)
+    dk = bg - sm
+    gx = cv2.Sobel(sm, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(sm, cv2.CV_32F, 0, 1, ksize=3)
+
+    us = np.linspace(-34.0, 28.0, 32, dtype=np.float32)
+    vs = np.linspace(-56.0, 56.0, 57, dtype=np.float32)
+    uu, vv = np.meshgrid(us, vs)
+    rho_rpe = np.hypot(uu / b_rpe, vv / a_eye)
+
+    m_rpe = (uu <= -2.0) & (uu >= -b_rpe) & (rho_rpe <= 0.96)
+    m_rpe_top = m_rpe & (vv > 0)
+    m_rpe_bot = m_rpe & (vv < 0)
+    m_rpe_edge = (uu >= -12.0) & (uu <= -2.0) & (np.abs(vv) <= 0.85 * a_eye)
+    m_lat_wing = (uu >= 3.0) & (uu <= 20.0) & (np.abs(vv) >= 0.30 * a_eye) & (np.abs(vv) <= 0.90 * a_eye)
+    m_lat_far = (uu >= 16.0) & (uu <= 28.0) & (np.abs(vv) <= 0.45 * a_eye)
+    m_lat = m_lat_wing | m_lat_far
+    m_edge_wing = (np.abs(uu) <= 4.0) & (np.abs(vv) >= 0.25 * a_eye) & (np.abs(vv) <= 0.90 * a_eye)
+    m_edge_all = (np.abs(uu) <= 4.0) & (np.abs(vv) <= 0.90 * a_eye)
+    m_tips_out = (uu >= -8.0) & (uu <= 10.0) & (np.abs(vv) >= 0.98 * a_eye) & (np.abs(vv) <= 1.16 * a_eye)
+
+    phi_prior = -12.0 if s_lat < 0 else 12.0
+
+    def _eval(cx: float, cy: float, phi_d: float) -> float:
+        pr = math.radians(phi_d)
+        ax, ay = -math.sin(pr), -math.cos(pr)
+        lx, ly = s_lat * math.cos(pr), -s_lat * math.sin(pr)
+        g_lat = gx * lx + gy * ly
+        mx = (uu * lx + vv * ax + float(cx)).astype(np.float32)
+        my = (uu * ly + vv * ay + float(cy)).astype(np.float32)
+        p_dk = cv2.remap(dk, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        p_gl = cv2.remap(g_lat, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        rt = float(p_dk[m_rpe_top].mean())
+        rb = float(p_dk[m_rpe_bot].mean())
+        rmin = min(rt, rb)
+        re = float(p_dk[m_rpe_edge].mean())
+        lm = float(p_dk[m_lat].mean())
+        tm = float(p_dk[m_tips_out].mean())
+        ew = float(p_gl[m_edge_wing].mean())
+        ea = float(p_gl[m_edge_all].mean())
+        dlat = s_lat * (cx - cx_piv)
+        sc = (
+            0.70 * (0.5 * (rt + rb) - lm)
+            + 0.50 * (rmin - lm)
+            + 0.35 * re
+            - 0.50 * max(0.0, tm)
+            + 0.70 * ew
+            + 0.25 * ea
+        )
+        sc -= 0.06 * ((phi_d - phi_prior) ** 2) + 0.06 * ((cy - cy_piv) ** 2) + 0.03 * ((dlat - 8.0) ** 2)
+        return sc
+
+    best_s = -1e9
+    best_p = (cx_piv + s_lat * 8.0, cy_piv, phi_prior)
+    for phi_d in range(int(phi_prior - 18), int(phi_prior + 19), 3):
+        for dcy in range(-8, 9, 2):
+            for dlat in range(-4, 17, 2):
+                cx = cx_piv + s_lat * float(dlat)
+                sc = _eval(cx, cy_piv + float(dcy), float(phi_d))
+                if sc > best_s:
+                    best_s = sc
+                    best_p = (cx, cy_piv + float(dcy), float(phi_d))
+
+    cx0, cy0, phi0 = best_p
+    best_s = -1e9
+    for phi_d in np.arange(phi0 - 3.0, phi0 + 3.5, 1.0):
+        for dcy in range(-2, 3, 1):
+            for dcx in range(-2, 3, 1):
+                sc = _eval(cx0 + float(dcx), cy0 + float(dcy), float(phi_d))
+                if sc > best_s:
+                    best_s = sc
+                    best_p = (cx0 + float(dcx), cy0 + float(dcy), float(phi_d))
+    return float(best_p[0]), float(best_p[1]), float(best_p[2])
 
 
 # ---------------------------------------------------------------------------
-# Zero-Shrinkage Bilateral Eye Rotation Tracker (in Head-Stabilized Frame)
+# Zero-Shrinkage Polar-Sector Bilateral Eye Rotation Tracker
 # ---------------------------------------------------------------------------
 def _grad_mag(patch: np.ndarray) -> np.ndarray:
     gx = cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3)
@@ -936,188 +1093,191 @@ def _grad_mag(patch: np.ndarray) -> np.ndarray:
     return np.hypot(gx, gy)
 
 
-def _track_single_eye_stab(
+def _track_single_eye_polar(
     arr_canon: np.ndarray,
     is_flash: np.ndarray,
     is_struggle: np.ndarray,
     head_x_c: np.ndarray,
     head_y_c: np.ndarray,
     head_ang_c: np.ndarray,
-    iod_px: float,
+    warp_iod_px: float,
     med_stab: np.ndarray,
     eye: EyeModel,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Track single eye rotation (dtheta_ccw_deg, corr, cx_stab, cy_stab) via 2-stage sharp template & ZNCC."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Track single eye rotation via polar-sector circular-shift matching over RPE+lens+cornea."""
     n = arr_canon.shape[0]
     valid_idx = np.where((~is_flash) & (~is_struggle) & np.isfinite(head_x_c))[0]
 
-    pr = max(44, int(round(max(eye.semi_major_s, eye.semi_minor_s) * 1.55 + 6)))
-    sz = 2 * pr + 1
+    a_eye = eye.semi_major_s
+    b_eye = eye.semi_minor_s
+    n_r = 28
+    n_th = 720  # 0.5 deg angular resolution
+    rs = np.linspace(0.12 * a_eye, 1.05 * a_eye, n_r, dtype=np.float32)
+    thetas = np.linspace(-180.0, 180.0, n_th, endpoint=False, dtype=np.float32)
+    rad = np.deg2rad(thetas)
 
-    # Local eye ellipse frame aligned to baseline eye major axis (rotated CCW by theta0_rel_head_rad from UP)
-    yy, xx = np.mgrid[-pr : pr + 1, -pr : pr + 1].astype(np.float32)
-    # Forward axis of eye at theta0 CCW from (0,-1) is (-sin(th), -cos(th)); lateral right is (cos(th), -sin(th))
-    ct = math.cos(eye.theta0_rel_head_rad)
-    st = math.sin(eye.theta0_rel_head_rad)
-    # Projection onto major axis (u_maj, + = anterior) and minor axis (v_min, + = right)
-    u_maj = -xx * st - yy * ct
-    v_min = xx * ct - yy * st
+    # Unit polar offsets in head-stabilized frame: theta=0 is outward (s_lat, 0); +theta is CCW
+    ux_grid = (rs[:, None] * (eye.sign_lat * np.cos(rad[None, :]))).astype(np.float32)
+    uy_grid = (rs[:, None] * (-eye.sign_lat * np.sin(rad[None, :]))).astype(np.float32)
 
-    # Tight eye-only mask: covers dark eyecup + lateral protruding corneal/lens dome, excludes static medial cranium
-    a_m = eye.semi_major_s * 1.16
-    b_m = eye.semi_minor_s * 1.24
-    base_mask = (
-        (((u_maj / a_m) ** 2 + (v_min / b_m) ** 2) <= 1.0)
-        & (eye.sign_lat * xx >= -0.78 * eye.semi_minor_s)
-    ).astype(np.float32)
+    def _extract_polar_strip(t: int, ox: float = 0.0, oy: float = 0.0) -> np.ndarray:
+        M_s2c = _pose_to_M_stab2canon(float(head_x_c[t]), float(head_y_c[t]), float(head_ang_c[t]), warp_iod_px)
+        xs = ux_grid + float(eye.cx_s + ox)
+        ys = uy_grid + float(eye.cy_s + oy)
+        gu = (M_s2c[0, 0] * xs + M_s2c[0, 1] * ys + M_s2c[0, 2]).astype(np.float32)
+        gv = (M_s2c[1, 0] * xs + M_s2c[1, 1] * ys + M_s2c[1, 2]).astype(np.float32)
+        return cv2.remap(arr_canon[t], gu, gv, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
 
-    r_ell = np.sqrt((u_maj / max(1.0, eye.semi_major_s)) ** 2 + (v_min / max(1.0, eye.semi_minor_s)) ** 2)
-    weight_map = (0.45 + 0.55 * np.exp(-0.5 * ((r_ell - 0.85) / 0.32) ** 2)).astype(np.float32) * base_mask
+    def _polar_feats(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        ps = cv2.GaussianBlur(p, (5, 3), 0)
+        dth = np.roll(ps, -4, axis=1) - np.roll(ps, 4, axis=1)
+        dr = cv2.Sobel(ps, cv2.CV_32F, 0, 1, ksize=3)
+        return ps, dth, np.hypot(dth, dr)
 
-    # Precompute head-stabilized eye patch extractor directly from raw canonical frame t (single bilinear warp!)
-    # Patch pixel (px, py) corresponds to stabilized coords (eye.cx_s + ox + px - pr, eye.cy_s + oy + py - pr)
-    def _extract_eye_patch(t: int, ox: float = 0.0, oy: float = 0.0) -> np.ndarray:
-        M_s2c = _pose_to_M_stab2canon(float(head_x_c[t]), float(head_y_c[t]), float(head_ang_c[t]), iod_px)
-        # M_p2s maps patch (px, py) -> stab (xs, ys): xs = px + (eye.cx_s + ox - pr), ys = py + (eye.cy_s + oy - pr)
-        tx_p = eye.cx_s + ox - float(pr)
-        ty_p = eye.cy_s + oy - float(pr)
-        A_s2c = np.vstack([M_s2c, [0.0, 0.0, 1.0]]).astype(np.float64)
-        B_p2s = np.array([[1.0, 0.0, tx_p], [0.0, 1.0, ty_p], [0.0, 0.0, 1.0]], dtype=np.float64)
-        M_p2c = (A_s2c @ B_p2s)[:2].astype(np.float32)
-        return cv2.warpAffine(
-            arr_canon[t], M_p2c, (sz, sz),
-            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_REPLICATE,
-        ).astype(np.float32)
-
-    med_patch = cv2.getRectSubPix(med_stab, (sz, sz), (float(eye.cx_s), float(eye.cy_s))).astype(np.float32)
+    # Reference polar strip on session median
+    gx_m = (ux_grid + float(eye.cx_s)).astype(np.float32)
+    gy_m = (uy_grid + float(eye.cy_s)).astype(np.float32)
+    med_strip = cv2.remap(med_stab, gx_m, gy_m, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
 
     if len(valid_idx) == 0:
         nan_a = np.full(n, np.nan, dtype=np.float64)
-        return nan_a, nan_a.copy(), nan_a.copy(), nan_a.copy()
+        return nan_a, nan_a.copy(), nan_a.copy(), nan_a.copy(), 0.0
 
+    rho_grid = np.hypot((rs[:, None] * np.cos(rad[None, :])) / b_eye, (rs[:, None] * np.sin(rad[None, :])) / a_eye).astype(np.float32)
+    r_ell_w = np.exp(-0.5 * ((rho_grid - 0.72) / 0.35) ** 2) * (rho_grid <= 1.10)
+    sec_base = np.abs(thetas) <= 135.0
+    th_w = np.clip(1.0 - (np.abs(thetas) / 140.0) ** 4, 0.0, 1.0)[None, :].astype(np.float32)
+    W_base = (r_ell_w * th_w).astype(np.float32)
+    W_base[:, ~sec_base] = 0.0
+
+    # Pick crisp initial reference frame near median posture
     cand_frames = valid_idx[np.linspace(0, len(valid_idx) - 1, min(80, len(valid_idx)), dtype=int)]
     best_ref_t = int(cand_frames[0])
     best_ref_sc = 1e12
-    m_bool = base_mask > 0.5
     for t in cand_frames:
-        p_t = _extract_eye_patch(int(t))
-        diff = float(np.mean(np.abs((p_t - p_t.mean()) - (med_patch - med_patch.mean()))[m_bool]))
+        p_t = _extract_polar_strip(int(t))
+        diff = float(np.mean(np.abs((p_t - p_t.mean()) - (med_strip - med_strip.mean()))[:, sec_base]))
         if diff < best_ref_sc:
             best_ref_sc = diff
             best_ref_t = int(t)
 
-    tpl0 = _extract_eye_patch(best_ref_t)
+    tpl0 = _extract_polar_strip(best_ref_t)
 
-    def _build_rot_bank(tpl_img: np.ndarray, angles_deg: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        tpl_g = _grad_mag(tpl_img)
-        n_a = len(angles_deg)
-        n_p = sz * sz
+    def _build_shift_bank(p_tpl: np.ndarray, shift_bins: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        ti0, td0, tg0 = _polar_feats(p_tpl)
+        n_a = len(shift_bins)
+        n_p = n_r * n_th
         vi = np.zeros((n_a, n_p), dtype=np.float32)
+        vd = np.zeros((n_a, n_p), dtype=np.float32)
         vg = np.zeros((n_a, n_p), dtype=np.float32)
         wm = np.zeros((n_a, n_p), dtype=np.float32)
-        for k, ang in enumerate(angles_deg):
-            M = cv2.getRotationMatrix2D((float(pr), float(pr)), float(ang), 1.0)
-            ri = cv2.warpAffine(tpl_img, M, (sz, sz), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            rg = cv2.warpAffine(tpl_g, M, (sz, sz), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            rm = cv2.warpAffine(base_mask, M, (sz, sz), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-            rw = cv2.warpAffine(weight_map, M, (sz, sz), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-            m_b = (rm > 0.5).ravel()
+        cur_ok = (np.abs(thetas) <= 140.0)[None, :]
+
+        for k, sb in enumerate(shift_bins):
+            sb_i = int(sb)
+            ri = np.roll(ti0, sb_i, axis=1)
+            rd = np.roll(td0, sb_i, axis=1)
+            rg = np.roll(tg0, sb_i, axis=1)
+            rw = np.roll(W_base, sb_i, axis=1) * cur_ok
+            m_b = (rw > 1e-4).ravel()
             w_b = rw.ravel()[m_b]
-            w_b = w_b / max(1e-6, float(w_b.sum()))
+            w_b = w_b / max(1e-8, float(w_b.sum()))
+            sw_b = np.sqrt(w_b)
 
-            iv = ri.ravel()[m_b]
-            iv_c = iv - float(np.dot(iv, w_b))
-            iv_w = iv_c * np.sqrt(w_b)
-            iv_w /= max(1e-6, float(np.linalg.norm(iv_w)))
+            def _prep(arr_f: np.ndarray) -> np.ndarray:
+                v = arr_f.ravel()[m_b]
+                v_c = v - float(np.dot(v, w_b))
+                v_w = v_c * sw_b
+                return v_w / max(1e-8, float(np.linalg.norm(v_w)))
 
-            gv = rg.ravel()[m_b]
-            gv_c = gv - float(np.dot(gv, w_b))
-            gv_w = gv_c * np.sqrt(w_b)
-            gv_w /= max(1e-6, float(np.linalg.norm(gv_w)))
+            wm[k, m_b] = sw_b
+            vi[k, m_b] = _prep(ri)
+            vd[k, m_b] = _prep(rd)
+            vg[k, m_b] = _prep(rg)
+        return vi, vd, vg, wm
 
-            wm[k, m_b] = np.sqrt(w_b)
-            vi[k, m_b] = iv_w
-            vg[k, m_b] = gv_w
-        return vi, vg, wm
-
-    def _score_bank(cur_img: np.ndarray, cur_g: np.ndarray, vi: np.ndarray, vg: np.ndarray, wm: np.ndarray) -> np.ndarray:
-        ci = cur_img.ravel()
-        cg = cur_g.ravel()
+    def _score_bank(p_cur: np.ndarray, vi: np.ndarray, vd: np.ndarray, vg: np.ndarray, wm: np.ndarray) -> np.ndarray:
+        ci_m, cd_m, cg_m = _polar_feats(p_cur)
+        ci = ci_m.ravel()
+        cd = cd_m.ravel()
+        cg = cg_m.ravel()
         w_sq = wm * wm
-        mean_i = w_sq @ ci
-        mean_g = w_sq @ cg
-        num_i = (vi * wm) @ ci
-        num_g = (vg * wm) @ cg
-        ci2 = w_sq @ (ci * ci) - mean_i * mean_i
-        cg2 = w_sq @ (cg * cg) - mean_g * mean_g
-        zncc_i = num_i / np.sqrt(np.maximum(1e-8, ci2))
-        zncc_g = num_g / np.sqrt(np.maximum(1e-8, cg2))
-        return 0.50 * zncc_i + 0.50 * zncc_g
+        mi = w_sq @ ci
+        md = w_sq @ cd
+        mg = w_sq @ cg
+        ni = (vi * wm) @ ci
+        nd = (vd * wm) @ cd
+        ng = (vg * wm) @ cg
+        ci2 = w_sq @ (ci * ci) - mi * mi
+        cd2 = w_sq @ (cd * cd) - md * md
+        cg2 = w_sq @ (cg * cg) - mg * mg
+        zi = ni / np.sqrt(np.maximum(1e-8, ci2))
+        zd = nd / np.sqrt(np.maximum(1e-8, cd2))
+        zg = ng / np.sqrt(np.maximum(1e-8, cg2))
+        return 0.35 * zi + 0.45 * zd + 0.20 * zg
 
-    # Stage 1: Coarse pass (-44..+44 deg, step 1.5 deg) to synthesize noise-free sharp canonical template
-    coarse_grid = np.arange(-44.0, 44.5, 1.5, dtype=np.float32)
-    vi1, vg1, wm1 = _build_rot_bank(tpl0, coarse_grid)
+    # Stage 1: Coarse pass (-45..+45 deg, step 1.5 deg = 3 bins) to synthesize sharp polar template
+    coarse_bins = np.arange(-90, 91, 3, dtype=np.int32)
+    coarse_deg = coarse_bins.astype(np.float64) * 0.5
+    vi1, vd1, vg1, wm1 = _build_shift_bank(tpl0, coarse_bins)
     ang_s1 = np.full(n, np.nan, dtype=np.float64)
     sc_s1 = np.full(n, np.nan, dtype=np.float64)
     for t in valid_idx:
-        p_t = _extract_eye_patch(int(t))
-        g_t = _grad_mag(p_t)
-        scores = _score_bank(p_t, g_t, vi1, vg1, wm1)
+        p_t = _extract_polar_strip(int(t))
+        scores = _score_bank(p_t, vi1, vd1, vg1, wm1)
         bi = int(np.argmax(scores))
-        ang_s1[t] = float(coarse_grid[bi])
+        ang_s1[t] = float(coarse_deg[bi])
         sc_s1[t] = float(scores[bi])
 
     med_s1 = float(np.nanmedian(ang_s1))
     good_s1 = valid_idx[np.isfinite(sc_s1[valid_idx]) & (sc_s1[valid_idx] >= np.nanpercentile(sc_s1[valid_idx], 40))]
     if len(good_s1) >= 5:
         ord_s1 = good_s1[np.argsort(np.abs(ang_s1[good_s1] - med_s1))[:20]]
-        aligned_tpls = []
+        aligned_strips = []
         for t in ord_s1:
-            p_t = _extract_eye_patch(int(t))
-            p_norm = (p_t - float(p_t.mean())) * (float(med_patch.std()) / max(1e-4, float(p_t.std()))) + float(med_patch.mean())
-            d_ang = float(ang_s1[t] - med_s1)
-            M = cv2.getRotationMatrix2D((float(pr), float(pr)), -d_ang, 1.0)
-            aligned_tpls.append(cv2.warpAffine(p_norm, M, (sz, sz), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE))
-        tpl_sharp = np.median(np.stack(aligned_tpls, axis=0), axis=0).astype(np.float32)
+            p_t = _extract_polar_strip(int(t))
+            p_norm = (p_t - float(p_t.mean())) * (float(med_strip.std()) / max(1e-4, float(p_t.std()))) + float(med_strip.mean())
+            d_bins = int(round(2.0 * float(ang_s1[t] - med_s1)))
+            aligned_strips.append(np.roll(p_norm, -d_bins, axis=1))
+        tpl_sharp = np.median(np.stack(aligned_strips, axis=0), axis=0).astype(np.float32)
     else:
         tpl_sharp = tpl0
         med_s1 = 0.0
 
-    # Stage 2: Precomputed 0.5 deg fine rotation bank + 5-point sub-pixel pivot offset refinement
-    fine_step = 0.5
-    fine_grid = np.arange(-46.0, 46.0 + 0.5 * fine_step, fine_step, dtype=np.float32)
-    vi_all, vg_all, wm_all = _build_rot_bank(tpl_sharp, fine_grid)
-    coarse_step_idx = 3
-    coarse_indices = np.arange(0, len(fine_grid), coarse_step_idx)
-    vi_c, vg_c, wm_c = vi_all[coarse_indices], vg_all[coarse_indices], wm_all[coarse_indices]
+    # Resting anatomical optical-axis angle from oriented iris-chord baseline
+    phi0_deg = math.degrees(eye.theta0_rel_head_rad)
 
-    shift_step = 2.8  # ~1.75% of STAB_IOD=160 px
+    # Stage 2: Fine 0.5-deg circular-shift bank (-46..+46 deg) + 5-point pivot offset refinement
+    fine_step = 0.5
+    fine_bins = np.arange(-92, 93, 1, dtype=np.int32)
+    fine_grid = fine_bins.astype(np.float64) * fine_step
+    vi_all, vd_all, vg_all, wm_all = _build_shift_bank(tpl_sharp, fine_bins)
+    coarse_indices = np.arange(0, len(fine_grid), 3)
+    vi_c, vd_c, vg_c, wm_c = vi_all[coarse_indices], vd_all[coarse_indices], vg_all[coarse_indices], wm_all[coarse_indices]
+
+    shift_step = 2.5
     offsets = [(0.0, 0.0), (shift_step, 0.0), (-shift_step, 0.0), (0.0, shift_step), (0.0, -shift_step)]
 
-    angs_out = np.full(n, np.nan, dtype=np.float64)
+    bd_out = np.full(n, np.nan, dtype=np.float64)
     corrs_out = np.full(n, np.nan, dtype=np.float64)
     ox_out = np.full(n, np.nan, dtype=np.float64)
     oy_out = np.full(n, np.nan, dtype=np.float64)
 
     for t in valid_idx:
-        p0 = _extract_eye_patch(int(t), 0.0, 0.0)
-        g0 = _grad_mag(p0)
-        sc0 = _score_bank(p0, g0, vi_c, vg_c, wm_c)
+        p0 = _extract_polar_strip(int(t), 0.0, 0.0)
+        sc0 = _score_bank(p0, vi_c, vd_c, vg_c, wm_c)
         bi_c = int(coarse_indices[int(np.argmax(sc0))])
-        # Wide +-9 deg fine window so 5-point pivot offset shifts never clip at f_lo/f_hi
         f_lo = max(0, bi_c - 18)
         f_hi = min(len(fine_grid), bi_c + 19)
 
-        vi_f, vg_f, wm_f = vi_all[f_lo:f_hi], vg_all[f_lo:f_hi], wm_all[f_lo:f_hi]
-        best_fine_scores = _score_bank(p0, g0, vi_f, vg_f, wm_f)
+        vi_f, vd_f, vg_f, wm_f = vi_all[f_lo:f_hi], vd_all[f_lo:f_hi], vg_all[f_lo:f_hi], wm_all[f_lo:f_hi]
+        best_fine_scores = _score_bank(p0, vi_f, vd_f, vg_f, wm_f)
         best_sc = float(np.max(best_fine_scores))
         best_ox, best_oy = 0.0, 0.0
 
         for ox, oy in offsets[1:]:
-            po = _extract_eye_patch(int(t), ox, oy)
-            go = _grad_mag(po)
-            so = _score_bank(po, go, vi_f, vg_f, wm_f)
+            po = _extract_polar_strip(int(t), ox, oy)
+            so = _score_bank(po, vi_f, vd_f, vg_f, wm_f)
             m_so = float(np.max(so))
             if m_so > best_sc + 0.002:
                 best_sc = m_so
@@ -1132,12 +1292,27 @@ def _track_single_eye_stab(
             if abs(denom) > 1e-9:
                 bd += fine_step * float(np.clip(0.5 * (y0 - y2) / denom, -1.0, 1.0))
 
-        angs_out[t] = bd + med_s1
+        bd_out[t] = bd
         corrs_out[t] = best_sc
         ox_out[t] = best_ox
         oy_out[t] = best_oy
 
-    return angs_out, corrs_out, eye.cx_s + ox_out, eye.cy_s + oy_out
+    angs_out = np.full(n, np.nan, dtype=np.float64)
+    ch_x_out = np.full(n, np.nan, dtype=np.float64)
+    ch_y_out = np.full(n, np.nan, dtype=np.float64)
+    if len(valid_idx):
+        med_bd = float(np.nanmedian(bd_out[valid_idx]))
+        dth_v = wrap_deg_pm180(bd_out[valid_idx] - med_bd)
+        angs_out[valid_idx] = wrap_deg_pm180(phi0_deg + dth_v)
+        dr = np.deg2rad(dth_v)
+        cd = np.cos(dr)
+        sd = np.sin(dr)
+        px_v = eye.cx_s + ox_out[valid_idx]
+        py_v = eye.cy_s + oy_out[valid_idx]
+        ch_x_out[valid_idx] = px_v + eye.chord_dx_s * cd + eye.chord_dy_s * sd
+        ch_y_out[valid_idx] = py_v - eye.chord_dx_s * sd + eye.chord_dy_s * cd
+
+    return angs_out, corrs_out, ch_x_out, ch_y_out, phi0_deg
 
 
 def track_eyes(
@@ -1148,24 +1323,22 @@ def track_eyes(
     head_ang_c: np.ndarray,
     is_struggle: np.ndarray,
 ) -> Dict[str, np.ndarray]:
-    """Track left and right eye rotations and map all eye landmarks back to canonical coordinates."""
+    """Track left and right eye rotations via polar RPE+cornea model and map landmarks to canonical coords."""
     n = calib.n_frames
-    l_dth, l_corr, l_cx_s, l_cy_s = _track_single_eye_stab(
+    l_ang_deg, l_corr, l_cx_s, l_cy_s, l_phi0 = _track_single_eye_polar(
         arr_canon, calib.is_flash, is_struggle, head_x_c, head_y_c, head_ang_c,
-        calib.iod_px, calib.med_head_stab, calib.left_eye,
+        calib.warp_iod_px, calib.med_head_stab, calib.left_eye,
     )
-    r_dth, r_corr, r_cx_s, r_cy_s = _track_single_eye_stab(
+    r_ang_deg, r_corr, r_cx_s, r_cy_s, r_phi0 = _track_single_eye_polar(
         arr_canon, calib.is_flash, is_struggle, head_x_c, head_y_c, head_ang_c,
-        calib.iod_px, calib.med_head_stab, calib.right_eye,
+        calib.warp_iod_px, calib.med_head_stab, calib.right_eye,
     )
-
-    l_ang_deg = wrap_deg_pm180(math.degrees(calib.left_eye.theta0_rel_head_rad) + l_dth)
-    r_ang_deg = wrap_deg_pm180(math.degrees(calib.right_eye.theta0_rel_head_rad) + r_dth)
+    calib.left_eye.theta0_rel_head_rad = math.radians(l_phi0)
+    calib.right_eye.theta0_rel_head_rad = math.radians(r_phi0)
 
     l_rel_deg = wrap_deg_pm180(l_ang_deg - np.nanmedian(l_ang_deg))
     r_rel_deg = wrap_deg_pm180(r_ang_deg - np.nanmedian(r_ang_deg))
 
-    # Compute poles in head-stabilized coords, then map center & poles to canonical coords via M_stab2canon(t)
     l_cx_c = np.full(n, np.nan, dtype=np.float64)
     l_cy_c = np.full(n, np.nan, dtype=np.float64)
     l_ax_c = np.full(n, np.nan, dtype=np.float64)
@@ -1180,10 +1353,10 @@ def track_eyes(
     r_px_c = np.full(n, np.nan, dtype=np.float64)
     r_py_c = np.full(n, np.nan, dtype=np.float64)
 
-    l_smaj_c = calib.left_eye.semi_major_s * (calib.iod_px / STAB_IOD)
-    l_smin_c = calib.left_eye.semi_minor_s * (calib.iod_px / STAB_IOD)
-    r_smaj_c = calib.right_eye.semi_major_s * (calib.iod_px / STAB_IOD)
-    r_smin_c = calib.right_eye.semi_minor_s * (calib.iod_px / STAB_IOD)
+    l_smaj_c = calib.left_eye.semi_major_s * (calib.warp_iod_px / STAB_IOD)
+    l_smin_c = calib.left_eye.semi_minor_s * (calib.warp_iod_px / STAB_IOD)
+    r_smaj_c = calib.right_eye.semi_major_s * (calib.warp_iod_px / STAB_IOD)
+    r_smin_c = calib.right_eye.semi_minor_s * (calib.warp_iod_px / STAB_IOD)
 
     def _map_pt(M: np.ndarray, xs: float, ys: float) -> Tuple[float, float]:
         return float(M[0, 0] * xs + M[0, 1] * ys + M[0, 2]), float(M[1, 0] * xs + M[1, 1] * ys + M[1, 2])
@@ -1191,23 +1364,23 @@ def track_eyes(
     for t in range(n):
         if calib.is_flash[t] or is_struggle[t] or not np.isfinite(head_x_c[t]):
             continue
-        M_s2c = _pose_to_M_stab2canon(float(head_x_c[t]), float(head_y_c[t]), float(head_ang_c[t]), calib.iod_px)
+        M_s2c = _pose_to_M_stab2canon(float(head_x_c[t]), float(head_y_c[t]), float(head_ang_c[t]), calib.warp_iod_px)
 
         if np.isfinite(l_ang_deg[t]):
             al = math.radians(float(l_ang_deg[t]))
             ux, uy = -math.sin(al), -math.cos(al)
             cx_s, cy_s = float(l_cx_s[t]), float(l_cy_s[t])
             l_cx_c[t], l_cy_c[t] = _map_pt(M_s2c, cx_s, cy_s)
-            l_ax_c[t], l_ay_c[t] = _map_pt(M_s2c, cx_s + calib.left_eye.semi_major_s * ux, cy_s + calib.left_eye.semi_major_s * uy)
-            l_px_c[t], l_py_c[t] = _map_pt(M_s2c, cx_s - calib.left_eye.semi_major_s * ux, cy_s - calib.left_eye.semi_major_s * uy)
+            l_ax_c[t], l_ay_c[t] = _map_pt(M_s2c, cx_s + calib.left_eye.radius_s * ux, cy_s + calib.left_eye.radius_s * uy)
+            l_px_c[t], l_py_c[t] = _map_pt(M_s2c, cx_s - calib.left_eye.radius_s * ux, cy_s - calib.left_eye.radius_s * uy)
 
         if np.isfinite(r_ang_deg[t]):
             ar = math.radians(float(r_ang_deg[t]))
             ux, uy = -math.sin(ar), -math.cos(ar)
             cx_s, cy_s = float(r_cx_s[t]), float(r_cy_s[t])
             r_cx_c[t], r_cy_c[t] = _map_pt(M_s2c, cx_s, cy_s)
-            r_ax_c[t], r_ay_c[t] = _map_pt(M_s2c, cx_s + calib.right_eye.semi_major_s * ux, cy_s + calib.right_eye.semi_major_s * uy)
-            r_px_c[t], r_py_c[t] = _map_pt(M_s2c, cx_s - calib.right_eye.semi_major_s * ux, cy_s - calib.right_eye.semi_major_s * uy)
+            r_ax_c[t], r_ay_c[t] = _map_pt(M_s2c, cx_s + calib.right_eye.radius_s * ux, cy_s + calib.right_eye.radius_s * uy)
+            r_px_c[t], r_py_c[t] = _map_pt(M_s2c, cx_s - calib.right_eye.radius_s * ux, cy_s - calib.right_eye.radius_s * uy)
 
     def _ang_vel(ang: np.ndarray) -> np.ndarray:
         vel = np.full(n, np.nan, dtype=np.float64)
@@ -1276,24 +1449,41 @@ def calibrate_session(video_path: Path, cache_dir: Path, save_overlay: bool = Tr
     canon_h, canon_w = arr_canon.shape[1], arr_canon.shape[2]
 
     anat = _calibrate_anatomy_from_ref(ref_med)
-    iod_px = float(anat["iod"])
-    semi_maj_s = 0.34 * STAB_IOD
-    semi_min_s = 0.24 * STAB_IOD
+    warp_iod_px = float(anat["iod"])
+    hx_sym, hy_sym, ang_sym = _refine_head_symmetry(
+        ref_med, float(anat["hx"]), float(anat["hy"]), float(anat["head_ang_img_rad"]), warp_iod_px,
+    )
+    radius_s = 0.30 * STAB_IOD
 
-    M_s2c0 = _pose_to_M_stab2canon(float(anat["hx"]), float(anat["hy"]), float(anat["head_ang_img_rad"]), iod_px)
+    M_s2c0 = _pose_to_M_stab2canon(hx_sym, hy_sym, ang_sym, warp_iod_px)
     med_stab0 = cv2.warpAffine(
         ref_med, M_s2c0, (STAB_W, STAB_H),
         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
         borderMode=cv2.BORDER_REPLICATE,
     ).astype(np.float32)
 
-    l_cx_s, l_cy_s = STAB_CX - 0.5 * STAB_IOD, STAB_CY
-    r_cx_s, r_cy_s = STAB_CX + 0.5 * STAB_IOD, STAB_CY
-    l_th0 = _fit_baseline_eye_axis_stab(med_stab0, l_cx_s, l_cy_s, semi_maj_s, semi_min_s, -1.0)
-    r_th0 = _fit_baseline_eye_axis_stab(med_stab0, r_cx_s, r_cy_s, semi_maj_s, semi_min_s, +1.0)
+    d_eye0, y_eye0, a_eye0, b_rpe0 = _calibrate_symmetric_eyeballs(med_stab0, np.zeros_like(med_stab0))
+    b_cor0 = 0.58 * b_rpe0
+    lp0_x, lp0_y = STAB_CX - d_eye0, y_eye0
+    rp0_x, rp0_y = STAB_CX + d_eye0, y_eye0
+    l_ch_x, l_ch_y, l_phi0 = _fit_iris_chord_near_eye(med_stab0, lp0_x, lp0_y, -1.0, a_eye0, b_rpe0)
+    r_ch_x, r_ch_y, r_phi0 = _fit_iris_chord_near_eye(med_stab0, rp0_x, rp0_y, +1.0, a_eye0, b_rpe0)
 
-    left_eye = EyeModel("left_eye", l_cx_s, l_cy_s, semi_maj_s, semi_min_s, l_th0, -1.0)
-    right_eye = EyeModel("right_eye", r_cx_s, r_cy_s, semi_maj_s, semi_min_s, r_th0, +1.0)
+    def _map0(xs: float, ys: float) -> Tuple[float, float]:
+        return float(M_s2c0[0, 0] * xs + M_s2c0[0, 1] * ys + M_s2c0[0, 2]), float(M_s2c0[1, 0] * xs + M_s2c0[1, 1] * ys + M_s2c0[1, 2])
+
+    lx0, ly0 = _map0(l_ch_x, l_ch_y)
+    rx0, ry0 = _map0(r_ch_x, r_ch_y)
+    iod_px = math.hypot(rx0 - lx0, ry0 - ly0)
+
+    left_eye = EyeModel(
+        "left_eye", lp0_x, lp0_y, a_eye0, math.radians(l_phi0), -1.0,
+        semi_minor_s=b_rpe0, cornea_minor_s=b_cor0, chord_dx_s=l_ch_x - lp0_x, chord_dy_s=l_ch_y - lp0_y,
+    )
+    right_eye = EyeModel(
+        "right_eye", rp0_x, rp0_y, a_eye0, math.radians(r_phi0), +1.0,
+        semi_minor_s=b_rpe0, cornea_minor_s=b_cor0, chord_dx_s=r_ch_x - rp0_x, chord_dy_s=r_ch_y - rp0_y,
+    )
 
     calib = SessionCalibration(
         video_path=video_path,
@@ -1311,14 +1501,15 @@ def calibrate_session(video_path: Path, cache_dir: Path, save_overlay: bool = Tr
         burst_start=burst_start,
         ref_med=ref_med,
         sil_ref=anat["sil"],
-        head_x0_c=float(anat["hx"]),
-        head_y0_c=float(anat["hy"]),
-        head_ang0_img_rad=float(anat["head_ang_img_rad"]),
+        head_x0_c=hx_sym,
+        head_y0_c=hy_sym,
+        head_ang0_img_rad=ang_sym,
+        warp_iod_px=warp_iod_px,
         iod_px=iod_px,
-        left_x0_c=float(anat["lx"]),
-        left_y0_c=float(anat["ly"]),
-        right_x0_c=float(anat["rx"]),
-        right_y0_c=float(anat["ry"]),
+        left_x0_c=lx0,
+        left_y0_c=ly0,
+        right_x0_c=rx0,
+        right_y0_c=ry0,
         left_eye=left_eye,
         right_eye=right_eye,
         med_head_stab=med_stab0,
@@ -1331,19 +1522,81 @@ def calibrate_session(video_path: Path, cache_dir: Path, save_overlay: bool = Tr
     return calib, arr_canon
 
 
+def _draw_spherical_eye_overlay(
+    img: np.ndarray,
+    cx: float,
+    cy: float,
+    ax: float,
+    ay: float,
+    px: float,
+    py: float,
+    semi_major_px: float,
+    semi_minor_px: float,
+    hx: float,
+    hy: float,
+    col: Tuple[int, int, int],
+    thick_arc: int = 3,
+    draw_center_dot: bool = True,
+    cornea_minor_px: Optional[float] = None,
+) -> None:
+    """Draw asymmetric eye contour (thick medial dark-RPE half-ellipse + thin lateral cornea dome), chord A-P, and gaze arrow."""
+    ic = (int(round(cx)), int(round(cy)))
+    ia = (int(round(ax)), int(round(ay)))
+    ip = (int(round(px)), int(round(py)))
+    maj_i = max(6, int(round(semi_major_px)))
+    min_i = max(4, int(round(semi_minor_px)))
+    cor_px = float(cornea_minor_px) if cornea_minor_px is not None else 0.58 * float(semi_minor_px)
+    cor_i = max(3, int(round(cor_px)))
+
+    # Compute iris chord unit vector (C -> A) and medial normal pointing toward head center (hx, hy)
+    du_x = ax - cx
+    du_y = ay - cy
+    n_len = max(1e-4, math.hypot(du_x, du_y))
+    ux, uy = du_x / n_len, du_y / n_len
+    n1x, n1y = -uy, ux
+    if (n1x * (hx - cx) + n1y * (hy - cy)) < 0.0:
+        n1x, n1y = -n1x, -n1y
+    # OpenCV ellipse major axis is along (ux, uy); +90 deg clockwise in image coords (+Y down) points along (-uy, ux)
+    maj_deg = math.degrees(math.atan2(uy, ux))
+    dot_cw = (-uy) * n1x + ux * n1y
+    s_med, e_med = (0.0, 180.0) if dot_cw >= 0.0 else (180.0, 360.0)
+    s_lat, e_lat = (180.0, 360.0) if dot_cw >= 0.0 else (0.0, 180.0)
+
+    # 1. Thin lateral half-ellipse enclosing transparent cornea dome & spherical lens
+    cv2.ellipse(img, ic, (maj_i, cor_i), maj_deg, s_lat, e_lat, col, 1, cv2.LINE_AA)
+    # 2. Thick medial half-ellipse hugging the dark RPE/retina edge toward the head
+    cv2.ellipse(img, ic, (maj_i, min_i), maj_deg, s_med, e_med, col, thick_arc, cv2.LINE_AA)
+    # 3. Straight iris/pupil chord P - A with filled white-core Anterior RPE corner and open Posterior RPE corner
+    cv2.line(img, ip, ia, col, 2, cv2.LINE_AA)
+    if draw_center_dot:
+        cv2.circle(img, ic, 3, col, -1, cv2.LINE_AA)
+    cv2.circle(img, ia, 5, (255, 255, 255), -1, cv2.LINE_AA)
+    cv2.circle(img, ia, 3, col, -1, cv2.LINE_AA)
+    cv2.circle(img, ip, 4, col, 2, cv2.LINE_AA)
+    # 4. Outward green optical/gaze arrow through spherical lens & transparent cornea
+    gaze_pt = (
+        int(round(cx - 1.85 * cor_px * n1x)),
+        int(round(cy - 1.85 * cor_px * n1y)),
+    )
+    cv2.arrowedLine(img, ic, gaze_pt, (0, 255, 0), 2, cv2.LINE_AA, tipLength=0.25)
+
+
 def save_cal_overlay(calib: SessionCalibration, out_path: Path) -> None:
-    """Save _cal_overlay.png showing calibrated silhouette, eyes, IOD ruler, stabilized median, and eye motion."""
+    """Save _cal_overlay.png showing calibrated silhouette, eyeball ellipses, RPE arcs, median, and eye motion."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     left_vis = cv2.cvtColor(np.clip(calib.ref_med, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
     cnts, _ = cv2.findContours(calib.sil_ref, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(left_vis, cnts, -1, (0, 220, 0), 2, cv2.LINE_AA)
 
-    hx, hy = int(round(calib.head_x0_c)), int(round(calib.head_y0_c))
+    M_s2c0 = _pose_to_M_stab2canon(calib.head_x0_c, calib.head_y0_c, calib.head_ang0_img_rad, calib.warp_iod_px)
+    hx0_io = float(M_s2c0[0, 0] * STAB_CX + M_s2c0[0, 1] * calib.left_eye.cy_s + M_s2c0[0, 2])
+    hy0_io = float(M_s2c0[1, 0] * STAB_CX + M_s2c0[1, 1] * calib.left_eye.cy_s + M_s2c0[1, 2])
+
     ax_end = (
-        int(round(calib.head_x0_c + 0.9 * calib.iod_px * math.cos(calib.head_ang0_img_rad))),
-        int(round(calib.head_y0_c + 0.9 * calib.iod_px * math.sin(calib.head_ang0_img_rad))),
+        int(round(hx0_io + 0.9 * calib.iod_px * math.cos(calib.head_ang0_img_rad))),
+        int(round(hy0_io + 0.9 * calib.iod_px * math.sin(calib.head_ang0_img_rad))),
     )
-    cv2.arrowedLine(left_vis, (hx, hy), ax_end, (0, 255, 255), 3, cv2.LINE_AA, tipLength=0.22)
+    cv2.arrowedLine(left_vis, (int(round(hx0_io)), int(round(hy0_io))), ax_end, (0, 255, 255), 3, cv2.LINE_AA, tipLength=0.22)
     cv2.line(
         left_vis,
         (int(round(calib.left_x0_c)), int(round(calib.left_y0_c))),
@@ -1351,31 +1604,34 @@ def save_cal_overlay(calib: SessionCalibration, out_path: Path) -> None:
         (0, 255, 0), 2, cv2.LINE_AA,
     )
 
-    scale_c = calib.iod_px / STAB_IOD
-    for em, cx0, cy0, col in (
-        (calib.left_eye, calib.left_x0_c, calib.left_y0_c, (255, 255, 0)),
-        (calib.right_eye, calib.right_x0_c, calib.right_y0_c, (255, 0, 255)),
-    ):
-        ang_d = math.degrees(calib.head_ang0_img_rad - em.theta0_rel_head_rad)
-        cv2.ellipse(
-            left_vis,
-            (int(round(cx0)), int(round(cy0))),
-            (int(round(em.semi_major_s * scale_c)), int(round(em.semi_minor_s * scale_c))),
-            ang_d, 0, 360, col, 3, cv2.LINE_AA,
-        )
-        cv2.circle(left_vis, (int(round(cx0)), int(round(cy0))), 5, col, -1, cv2.LINE_AA)
-
+    scale_c = calib.warp_iod_px / STAB_IOD
     med_s = calib.med_head_stab if calib.med_head_stab is not None else np.zeros((STAB_H, STAB_W), dtype=np.float32)
     stab_vis = cv2.cvtColor(np.clip(med_s, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    cv2.line(stab_vis, (int(STAB_CX), 25), (int(STAB_CX), STAB_H - 25), (0, 255, 255), 1, cv2.LINE_AA)
+
     for em, col in ((calib.left_eye, (255, 255, 0)), (calib.right_eye, (255, 0, 255))):
-        ang_s = -90.0 - math.degrees(em.theta0_rel_head_rad)
-        cv2.ellipse(
-            stab_vis,
-            (int(round(em.cx_s)), int(round(em.cy_s))),
-            (int(round(em.semi_major_s)), int(round(em.semi_minor_s))),
-            ang_s, 0, 360, col, 2, cv2.LINE_AA,
+        phi = em.theta0_rel_head_rad
+        ux, uy = -math.sin(phi), -math.cos(phi)
+        ch_x_s = em.cx_s + em.chord_dx_s
+        ch_y_s = em.cy_s + em.chord_dy_s
+        ax_s, ay_s = ch_x_s + em.semi_major_s * ux, ch_y_s + em.semi_major_s * uy
+        px_s, py_s = ch_x_s - em.semi_major_s * ux, ch_y_s - em.semi_major_s * uy
+        _draw_spherical_eye_overlay(
+            stab_vis, ch_x_s, ch_y_s, ax_s, ay_s, px_s, py_s,
+            em.semi_major_s, em.semi_minor_s, STAB_CX, ch_y_s, col, thick_arc=3,
+            cornea_minor_px=em.cornea_minor_s,
         )
-        cv2.circle(stab_vis, (int(round(em.cx_s)), int(round(em.cy_s))), 4, col, -1, cv2.LINE_AA)
+        cx_c = float(M_s2c0[0, 0] * ch_x_s + M_s2c0[0, 1] * ch_y_s + M_s2c0[0, 2])
+        cy_c = float(M_s2c0[1, 0] * ch_x_s + M_s2c0[1, 1] * ch_y_s + M_s2c0[1, 2])
+        ax_c = float(M_s2c0[0, 0] * ax_s + M_s2c0[0, 1] * ay_s + M_s2c0[0, 2])
+        ay_c = float(M_s2c0[1, 0] * ax_s + M_s2c0[1, 1] * ay_s + M_s2c0[1, 2])
+        px_c = float(M_s2c0[0, 0] * px_s + M_s2c0[0, 1] * py_s + M_s2c0[0, 2])
+        py_c = float(M_s2c0[1, 0] * px_s + M_s2c0[1, 1] * py_s + M_s2c0[1, 2])
+        _draw_spherical_eye_overlay(
+            left_vis, cx_c, cy_c, ax_c, ay_c, px_c, py_c,
+            em.semi_major_s * scale_c, em.semi_minor_s * scale_c, hx0_io, hy0_io, col, thick_arc=3,
+            cornea_minor_px=em.cornea_minor_s * scale_c,
+        )
 
     em_map = calib.eye_motion_stab if calib.eye_motion_stab is not None else np.zeros((STAB_H, STAB_W), dtype=np.float32)
     em_norm = np.clip(em_map / max(20.0, float(np.percentile(em_map, 99.5))) * 255.0, 0, 255).astype(np.uint8)
@@ -1394,7 +1650,9 @@ def save_cal_overlay(calib: SessionCalibration, out_path: Path) -> None:
 
     ax2 = fig.add_subplot(gs[0, 1])
     ax2.imshow(cv2.cvtColor(stab_vis, cv2.COLOR_BGR2RGB))
-    ax2.set_title(f"Head-Stabilized Median (IOD={STAB_IOD:.0f}px)")
+    ax2.set_title(
+        f"Head-Stabilized Median (a={calib.left_eye.semi_major_s:.0f}px, b_rpe={calib.left_eye.semi_minor_s:.0f}px, b_cor={calib.left_eye.cornea_minor_s:.0f}px)"
+    )
     ax2.axis("off")
 
     ax3 = fig.add_subplot(gs[1, 1])
@@ -1609,46 +1867,30 @@ def _draw_frame_overlays(
             ex, ey = row[f"{prefix}_x_px"], row[f"{prefix}_y_px"]
             ax, ay = row[f"{prefix}_ant_x_px"], row[f"{prefix}_ant_y_px"]
             px_p, py_p = row[f"{prefix}_post_x_px"], row[f"{prefix}_post_y_px"]
-            smaj, smin = row[f"{prefix}_semi_major_px"], row[f"{prefix}_semi_minor_px"]
+            smaj_px = row[f"{prefix}_semi_major_px"]
+            smin_px = row[f"{prefix}_semi_minor_px"]
             if np.isfinite(ex) and np.isfinite(ax) and np.isfinite(px_p):
                 z_c = _to_zoom(float(ex), float(ey))
                 z_a = _to_zoom(float(ax), float(ay))
                 z_p = _to_zoom(float(px_p), float(py_p))
-                ang_z_deg = math.degrees(math.atan2(float(z_a[1] - z_c[1]), float(z_a[0] - z_c[0])))
-                cv2.ellipse(
-                    zoom, z_c,
-                    (max(6, int(round(float(smaj) * z_scale))), max(6, int(round(float(smin) * z_scale)))),
-                    ang_z_deg, 0, 360, col, 2, cv2.LINE_AA,
+                cor_px = 0.58 * float(smin_px)
+                _draw_spherical_eye_overlay(
+                    zoom, z_c[0], z_c[1], z_a[0], z_a[1], z_p[0], z_p[1],
+                    float(smaj_px) * z_scale, float(smin_px) * z_scale, zh_c[0], zh_c[1], col, thick_arc=3,
+                    cornea_minor_px=cor_px * z_scale,
                 )
-                cv2.line(zoom, z_p, z_a, col, 2, cv2.LINE_AA)
-                cv2.circle(zoom, z_c, 4, col, -1, cv2.LINE_AA)
-                cv2.circle(zoom, z_a, 6, (255, 255, 255), -1, cv2.LINE_AA)
-                cv2.circle(zoom, z_a, 4, col, -1, cv2.LINE_AA)
-                cv2.circle(zoom, z_p, 5, col, 2, cv2.LINE_AA)
-
-                # Outward lateral gaze normal perpendicular to major axis
-                du_x = z_a[0] - z_c[0]
-                du_y = z_a[1] - z_c[1]
-                n_len = max(1.0, math.hypot(du_x, du_y))
-                n1x, n1y = -du_y / n_len, du_x / n_len
-                if ((z_c[0] + n1x * 20 - zh_c[0]) ** 2 + (z_c[1] + n1y * 20 - zh_c[1]) ** 2) < (
-                    (z_c[0] - n1x * 20 - zh_c[0]) ** 2 + (z_c[1] - n1y * 20 - zh_c[1]) ** 2
-                ):
-                    n1x, n1y = -n1x, -n1y
-                out_pt = (
-                    int(round(z_c[0] + n1x * float(smin) * z_scale * 1.15)),
-                    int(round(z_c[1] + n1y * float(smin) * z_scale * 1.15)),
-                )
-                cv2.line(zoom, z_c, out_pt, (0, 255, 0), 2, cv2.LINE_AA)
 
                 rel_d = row[f"{prefix}_rel_deg"]
                 txt_x = max(8, z_c[0] - 58)
-                txt_y = min(zoom_sz - 14, z_c[1] + int(round(float(smaj) * z_scale)) + 26)
+                txt_y = min(zoom_sz - 14, z_c[1] + int(round(float(smaj_px) * z_scale)) + 26)
                 cv2.putText(zoom, f"{lbl}: {rel_d:+.1f} deg", (txt_x, txt_y), cv2.FONT_HERSHEY_SIMPLEX, 0.56, col, 2, cv2.LINE_AA)
 
-                # Also mark major axis + anterior pole on raw panel
-                cv2.line(vis_full, (int(round(px_p)), int(round(py_p))), (int(round(ax)), int(round(ay))), col, 3, cv2.LINE_AA)
-                cv2.circle(vis_full, (int(round(ax)), int(round(ay))), 5, (255, 255, 255), -1, cv2.LINE_AA)
+                # Draw asymmetric dorsal eye overlay (dark-RPE half-ellipse + cornea dome + iris chord + gaze arrow)
+                _draw_spherical_eye_overlay(
+                    vis_full, float(ex), float(ey), float(ax), float(ay), float(px_p), float(py_p),
+                    float(smaj_px), float(smin_px), float(hx), float(hy), col, thick_arc=3,
+                    cornea_minor_px=cor_px,
+                )
     else:
         # Fallback unstabilized crop for flash / struggle frames
         cx_f = float(hx) if np.isfinite(hx) else w_img * 0.5
@@ -1944,17 +2186,54 @@ def process_single_video(
     else:
         head_x_c, head_y_c, head_ang_c, head_corr, is_struggle = _track_head_pose(
             arr_canon, calib.is_flash, calib.fdiff, calib.ref_med,
-            {"hx": calib.head_x0_c, "hy": calib.head_y0_c, "head_ang_img_rad": calib.head_ang0_img_rad, "iod": calib.iod_px},
+            {"hx": calib.head_x0_c, "hy": calib.head_y0_c, "head_ang_img_rad": calib.head_ang0_img_rad, "iod": calib.warp_iod_px},
         )
         med_stab, eye_motion, _ = _build_head_stabilized_summary(
-            arr_canon, calib.is_flash, is_struggle, head_x_c, head_y_c, head_ang_c, head_corr, calib.iod_px,
+            arr_canon, calib.is_flash, is_struggle, head_x_c, head_y_c, head_ang_c, head_corr, calib.warp_iod_px,
         )
         calib.med_head_stab = med_stab
         calib.eye_motion_stab = eye_motion
-        save_cal_overlay(calib, cal_path)
+
+        # Calibrate symmetric eye pivots and oriented resting iris chords in head-stabilized coordinates
+        d_eye, y_eye, a_eye, b_rpe = _calibrate_symmetric_eyeballs(med_stab, eye_motion)
+        b_cor = 0.58 * b_rpe
+        lp_x, lp_y = STAB_CX - d_eye, y_eye
+        rp_x, rp_y = STAB_CX + d_eye, y_eye
+        l_ch_x, l_ch_y, l_phi0 = _fit_iris_chord_near_eye(med_stab, lp_x, lp_y, -1.0, a_eye, b_rpe)
+        r_ch_x, r_ch_y, r_phi0 = _fit_iris_chord_near_eye(med_stab, rp_x, rp_y, +1.0, a_eye, b_rpe)
+
+        calib.left_eye = EyeModel(
+            "left_eye", lp_x, lp_y, a_eye, math.radians(l_phi0), -1.0,
+            semi_minor_s=b_rpe, cornea_minor_s=b_cor, chord_dx_s=l_ch_x - lp_x, chord_dy_s=l_ch_y - lp_y,
+        )
+        calib.right_eye = EyeModel(
+            "right_eye", rp_x, rp_y, a_eye, math.radians(r_phi0), +1.0,
+            semi_minor_s=b_rpe, cornea_minor_s=b_cor, chord_dx_s=r_ch_x - rp_x, chord_dy_s=r_ch_y - rp_y,
+        )
+
+        M_s2c0 = _pose_to_M_stab2canon(calib.head_x0_c, calib.head_y0_c, calib.head_ang0_img_rad, calib.warp_iod_px)
+        calib.left_x0_c = float(M_s2c0[0, 0] * l_ch_x + M_s2c0[0, 1] * l_ch_y + M_s2c0[0, 2])
+        calib.left_y0_c = float(M_s2c0[1, 0] * l_ch_x + M_s2c0[1, 1] * l_ch_y + M_s2c0[1, 2])
+        calib.right_x0_c = float(M_s2c0[0, 0] * r_ch_x + M_s2c0[0, 1] * r_ch_y + M_s2c0[0, 2])
+        calib.right_y0_c = float(M_s2c0[1, 0] * r_ch_x + M_s2c0[1, 1] * r_ch_y + M_s2c0[1, 2])
+        calib.iod_px = math.hypot(calib.right_x0_c - calib.left_x0_c, calib.right_y0_c - calib.left_y0_c)
 
         eye_tr = track_eyes(arr_canon, calib, head_x_c, head_y_c, head_ang_c, is_struggle)
-        df = build_final_dataframe(calib, head_x_c, head_y_c, head_ang_c, head_corr, is_struggle, eye_tr)
+        save_cal_overlay(calib, cal_path)
+
+        # Report inter-ocular midpoint in CSV/overlays while keeping ECC head trajectory exact
+        head_mid_y_s = 0.5 * (l_ch_y + r_ch_y)
+        head_io_x = np.full_like(head_x_c, np.nan)
+        head_io_y = np.full_like(head_y_c, np.nan)
+        for t in range(calib.n_frames):
+            if np.isfinite(head_x_c[t]):
+                Mt = _pose_to_M_stab2canon(float(head_x_c[t]), float(head_y_c[t]), float(head_ang_c[t]), calib.warp_iod_px)
+                head_io_x[t] = float(Mt[0, 0] * STAB_CX + Mt[0, 1] * head_mid_y_s + Mt[0, 2])
+                head_io_y[t] = float(Mt[1, 0] * STAB_CX + Mt[1, 1] * head_mid_y_s + Mt[1, 2])
+        calib.head_x0_c = 0.5 * (calib.left_x0_c + calib.right_x0_c)
+        calib.head_y0_c = 0.5 * (calib.left_y0_c + calib.right_y0_c)
+
+        df = build_final_dataframe(calib, head_io_x, head_io_y, head_ang_c, head_corr, is_struggle, eye_tr)
         out_root.mkdir(parents=True, exist_ok=True)
         df.to_csv(csv_path, index=False)
         print(f"[CSV] Wrote {len(df)} rows -> {csv_path}")

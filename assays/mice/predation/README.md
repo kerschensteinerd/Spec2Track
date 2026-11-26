@@ -1,4 +1,4 @@
-# Mouse-Cricket Predation (`assays/predation/`)
+# Mouse-Cricket Predation (`assays/mice/predation/`)
 
 Standalone CPU tracker (`track_predation_mouse.py`) for overhead recordings of mouse-cricket predation in a `45 × 38 cm` arena across varying camera positions, crops, lens distortions, and reflective Perspex walls.
 
@@ -10,10 +10,10 @@ Standalone CPU tracker (`track_predation_mouse.py`) for overhead recordings of m
 ## Example Outputs
 
 ### Side-by-Side Verification Frame (Raw Overlay + Rectified `45 × 38 cm` Schematic)
-![Predation Verification Frame](../../docs/images/predation_example.png)
+![Predation Verification Frame](../../../docs/images/predation_example.png)
 
 ### Perspective Floor Calibration & Rectified Warp (`_cal_overlay.png`)
-![Predation Calibration Overlay](../../docs/images/predation_cal_overlay.png)
+![Predation Calibration Overlay](../../../docs/images/predation_cal_overlay.png)
 
 ---
 
@@ -31,16 +31,16 @@ Standalone CPU tracker (`track_predation_mouse.py`) for overhead recordings of m
 
 ### Interactive GUI
 ```bash
-python assays/predation/track_predation_mouse.py
+python assays/mice/predation/track_predation_mouse.py
 ```
 
 ### Headless CLI
 ```bash
 # Track a single video or folder of videos
-python assays/predation/track_predation_mouse.py path/to/predation_videos --workers 3 --skip-existing
+python assays/mice/predation/track_predation_mouse.py path/to/predation_videos --workers 3 --skip-existing
 
 # Fast CSV + QC export without full _tracked.mp4 rendering
-python assays/predation/track_predation_mouse.py path/to/video.mp4 --no-video
+python assays/mice/predation/track_predation_mouse.py path/to/video.mp4 --no-video
 ```
 
 Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.

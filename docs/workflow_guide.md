@@ -19,7 +19,7 @@ Select **1–4 development recordings** (or short representative clips alongside
 
 ## Step 2: Author the Assay Specification (`spec.md`)
 
-1. Copy [`prompts/spec_scaffold.md`](../prompts/spec_scaffold.md) to `assays/<your_assay>/spec.md`.
+1. Copy [`prompts/spec_scaffold.md`](../prompts/spec_scaffold.md) to `assays/<species>/<your_assay>/spec.md`.
 2. Fill in every relevant section—focusing especially on:
    - **Biological endpoint & failure sensitivity:** Which boundaries or metrics cannot tolerate error (e.g., doorway assignments, pupil diameter during constriction)?
    - **Metric geometry & coordinate origin:** Exact physical dimensions (cm or mm), wall heights, target height above floor (`~1.5 cm` for adult mice), and origin `(0, 0)`.

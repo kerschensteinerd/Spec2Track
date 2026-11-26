@@ -1994,13 +1994,13 @@ def find_native_tracker(csv_path: Path, raw_video: Optional[Path], adapter: Beha
     candidates: List[Path] = []
     for d in search_dirs:
         for name in preferred:
-            for pat in (name, f"*/{name}", f"assays/*/{name}"):
+            for pat in (name, f"*/{name}", f"assays/*/{name}", f"assays/*/*/{name}"):
                 for p_sub in sorted(d.glob(pat)):
                     if p_sub.is_file() and p_sub not in candidates:
                         candidates.append(p_sub)
     if not candidates:
         for d in search_dirs:
-            for pat in ("track_*.py", "*/track_*.py", "assays/*/track_*.py"):
+            for pat in ("track_*.py", "*/track_*.py", "assays/*/track_*.py", "assays/*/*/track_*.py"):
                 for p in sorted(d.glob(pat)):
                     if p.is_file() and p not in candidates:
                         candidates.append(p)

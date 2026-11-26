@@ -1,4 +1,4 @@
-# Open-Field Spotlight Avoidance (`assays/open_field/`)
+# Open-Field Spotlight Avoidance (`assays/mice/open_field/`)
 
 Standalone chunk concatenator (`concat_openfield_chunks.py`) and distortion-corrected tracker (`track_openfield.py`) for `50 × 50 cm` open-field recordings under IR illumination with an intermittent visible-light spotlight.
 
@@ -10,7 +10,7 @@ Standalone chunk concatenator (`concat_openfield_chunks.py`) and distortion-corr
 ## Example Output
 
 ### Synchronized Dual-Panel Verification Frame
-![Open-Field Verification Frame](../../docs/images/open_field_example.png)
+![Open-Field Verification Frame](../../../docs/images/open_field_example.png)
 
 ---
 
@@ -28,17 +28,17 @@ Standalone chunk concatenator (`concat_openfield_chunks.py`) and distortion-corr
 
 ### Interactive GUI
 ```bash
-python assays/open_field/concat_openfield_chunks.py
-python assays/open_field/track_openfield.py
+python assays/mice/open_field/concat_openfield_chunks.py
+python assays/mice/open_field/track_openfield.py
 ```
 
 ### Headless CLI
 ```bash
 # 1. Concatenate sequential chunk AVIs (ignores cropped/ subfolders)
-python assays/open_field/concat_openfield_chunks.py path/to/session_folder
+python assays/mice/open_field/concat_openfield_chunks.py path/to/session_folder
 
 # 2. Track the concatenated video (pass --no-video to skip _tracked.mp4)
-python assays/open_field/track_openfield.py path/to/session_folder/OpenField_concatenated.mp4
+python assays/mice/open_field/track_openfield.py path/to/session_folder/OpenField_concatenated.mp4
 ```
 
 Key `track_openfield.py` flags: `--no-video`, `--from-csv`, `--calibrate-only`, `--skip-existing`, `--workers`, `--spotcheck-dir`, `--gui`, `--no-gui`.

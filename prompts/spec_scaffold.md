@@ -1,6 +1,6 @@
 # Spec2Track Assay Specification Scaffold
 
-Copy the template below into a new assay folder (e.g., `assays/<your_assay>/spec.md`), fill in the `[bracketed]` fields, and remove any `(Optional)` bullets that do not apply. It works for either a single representative video or a multi-video development set spanning different animals, lighting conditions, or camera rigs (e.g., H-box, open field, pupil tracking, pole descent, or looming assays).
+Copy the template below into a new assay folder (e.g., `assays/<species>/<your_assay>/spec.md`), fill in the `[bracketed]` fields, and remove any `(Optional)` bullets that do not apply. It works for either a single representative video or a multi-video development set spanning different animals, lighting conditions, or camera rigs (e.g., H-box, open field, pupil tracking, pole descent, or looming assays).
 
 ---
 

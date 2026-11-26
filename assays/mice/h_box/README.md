@@ -1,4 +1,4 @@
-# H-Box Dark/Light Foraging & Avoidance (`assays/h_box/`)
+# H-Box Dark/Light Foraging & Avoidance (`assays/mice/h_box/`)
 
 Standalone CPU tracker (`track_hbox.py`) for mice navigating a three-compartment H-Box arena under infrared (IR) illumination with intermittent visible light in the corridor and feeding zone.
 
@@ -10,7 +10,7 @@ Standalone CPU tracker (`track_hbox.py`) for mice navigating a three-compartment
 ## Example Output
 
 ### Synchronized Dual-Panel Verification Frame
-![H-Box Verification Frame](../../docs/images/h_box_example.png)
+![H-Box Verification Frame](../../../docs/images/h_box_example.png)
 
 ---
 
@@ -27,16 +27,16 @@ Standalone CPU tracker (`track_hbox.py`) for mice navigating a three-compartment
 
 ### Interactive GUI
 ```bash
-python assays/h_box/track_hbox.py
+python assays/mice/h_box/track_hbox.py
 ```
 
 ### Headless CLI
 ```bash
 # Track a folder of H-Box videos across 2 CPU workers
-python assays/h_box/track_hbox.py path/to/hbox_videos --workers 2 --skip-existing
+python assays/mice/h_box/track_hbox.py path/to/hbox_videos --workers 2 --skip-existing
 
 # Fast CSV + QC export only (skip _tracked.mp4 rendering)
-python assays/h_box/track_hbox.py path/to/recording.avi --no-video
+python assays/mice/h_box/track_hbox.py path/to/recording.avi --no-video
 ```
 
 Key `track_hbox.py` flags: `--output-dir`, `--cache-dir`, `--ref-bg`, `--no-align`, `--no-video`, `--workers`, `--skip-existing`, `--extract-only`, `--solve-only`, `--render-only`, `--verify-cal`, `--gui`, `--no-gui`.

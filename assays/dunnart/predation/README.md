@@ -1,4 +1,4 @@
-# Fat-Tailed Dunnart-Cricket Predation (`assays/predation_dunnart/`)
+# Fat-Tailed Dunnart-Cricket Predation (`assays/dunnart/predation/`)
 
 Standalone CPU tracker (`track_predation_dunnart.py`) for overhead recordings of fat-tailed dunnart-cricket predation in a `45 × 38 cm` arena across varying camera positions, crops, lens distortions, and wall reflections.
 
@@ -10,10 +10,10 @@ Standalone CPU tracker (`track_predation_dunnart.py`) for overhead recordings of
 ## Example Outputs
 
 ### Side-by-Side Verification Frame (Raw Overlay + Rectified `45 × 38 cm` Schematic)
-![Dunnart-Cricket Predation Verification Frame](../../docs/images/predation_dunnart_example.png)
+![Dunnart-Cricket Predation Verification Frame](../../../docs/images/predation_dunnart_example.png)
 
 ### Perspective Floor Calibration & Rectified Warp (`_cal_overlay.png`)
-![Dunnart-Cricket Predation Calibration Overlay](../../docs/images/predation_dunnart_cal_overlay.png)
+![Dunnart-Cricket Predation Calibration Overlay](../../../docs/images/predation_dunnart_cal_overlay.png)
 
 ---
 
@@ -31,16 +31,16 @@ Standalone CPU tracker (`track_predation_dunnart.py`) for overhead recordings of
 
 ### Interactive GUI
 ```bash
-python assays/predation_dunnart/track_predation_dunnart.py
+python assays/dunnart/predation/track_predation_dunnart.py
 ```
 
 ### Headless CLI
 ```bash
 # Track a single video or folder of videos
-python assays/predation_dunnart/track_predation_dunnart.py path/to/dunnart_videos --workers 3 --skip-existing
+python assays/dunnart/predation/track_predation_dunnart.py path/to/dunnart_videos --workers 3 --skip-existing
 
 # Fast CSV + QC export without full _tracked.mp4 rendering
-python assays/predation_dunnart/track_predation_dunnart.py path/to/video.mp4 --no-video
+python assays/dunnart/predation/track_predation_dunnart.py path/to/video.mp4 --no-video
 ```
 
 Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.

@@ -1,4 +1,4 @@
-# Head-Fixed IR Pupil Tracking (`assays/pupil/`)
+# Head-Fixed IR Pupil Tracking (`assays/mice/pupil/`)
 
 Standalone CPU ellipse tracker, blink detector, and stimulus brightness extractor (`track_pupil.py`) for close-up infrared (IR) head-fixed rodent pupil recordings across varying camera angles, left/right eyes, and contrast levels.
 
@@ -10,13 +10,13 @@ Standalone CPU ellipse tracker, blink detector, and stimulus brightness extracto
 ## Example Outputs
 
 ### Fitted Pupil Ellipse & Excluded Corneal Glint Overlay
-![Pupil Tracking Frame](../../docs/images/pupil_example.png)
+![Pupil Tracking Frame](../../../docs/images/pupil_example.png)
 
 ### Full-Session Pupil Diameter, Blink Flags & Stimulus Trace
-![Pupil Trace QC](../../docs/images/pupil_trace_qc.png)
+![Pupil Trace QC](../../../docs/images/pupil_trace_qc.png)
 
 ### Automated 16-Frame Spot-Check Grid (`_spotcheck.png`)
-![Pupil Spotcheck Grid](../../docs/images/pupil_spotcheck.png)
+![Pupil Spotcheck Grid](../../../docs/images/pupil_spotcheck.png)
 
 ---
 
@@ -34,19 +34,19 @@ Standalone CPU ellipse tracker, blink detector, and stimulus brightness extracto
 
 ### Interactive GUI
 ```bash
-python assays/pupil/track_pupil.py
+python assays/mice/pupil/track_pupil.py
 ```
 
 ### Headless CLI
 ```bash
 # Track a single pupil video
-python assays/pupil/track_pupil.py path/to/pupil_video.mp4
+python assays/mice/pupil/track_pupil.py path/to/pupil_video.mp4
 
 # Batch-process a folder with 2 workers, skipping completed videos
-python assays/pupil/track_pupil.py path/to/pupil_folder --workers 2 --skip-existing
+python assays/mice/pupil/track_pupil.py path/to/pupil_folder --workers 2 --skip-existing
 
 # Export CSV + QC plots only (skip _tracked.mp4 rendering)
-python assays/pupil/track_pupil.py path/to/pupil_folder --no-video --workers 2
+python assays/mice/pupil/track_pupil.py path/to/pupil_folder --no-video --workers 2
 ```
 
 Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.
