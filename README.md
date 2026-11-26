@@ -16,13 +16,13 @@
 
 Quantitative behavioral analysis often forces labs into an awkward trade-off:
 
-- **Supervised pose-estimation pipelines** (e.g., DeepLabCut, SLEAP) achieve high accuracy once trained, but require manual landmark annotation, GPU training/inference, and careful retraining whenever camera angles, arenas, or illumination conditions shift.
+- **Supervised pose-estimation pipelines** (e.g., DeepLabCut, SLEAP) achieve high accuracy once trained, but require manual landmark annotation, GPU training/inference, and careful retraining whenever camera angles, arenas, or illumination conditions shift. More fundamentally, CNN-based keypoint detectors operate on local pixel appearance with **no contextual understanding of the behavioral task design, arena geometry, optics, or physical constraints** (e.g., 3D wall height, mirror reflections, transparent corneas, or stimulus sync flashes).
 - **Runtime foundation-model or AI-agent pipelines** (e.g., SAM2-based trackers, online VLM video agents) reduce per-assay labeling, but introduce heavy GPU requirements, cloud API costs, latency, or non-determinism across multi-hour behavioral datasets.
 - **Hand-coded classical CV scripts** are fast, transparent, and cheap to run on any CPU, but are time-consuming for biologists to write and debug from scratch—especially when handling wide-angle lens distortion, wall reflections, and occlusions.
 
 **Spec2Track resolves this trade-off by separating synthesis from execution:**
 
-1. **Development (one-time per assay):** A multimodal, code-executing LLM inspects representative frames from development videos alongside a structured [Assay Specification (`spec.md`)](prompts/spec_scaffold.md), writes a tailored Python/OpenCV tracker with built-in self-calibration and QC overlays, and refines edge cases through brief timestamped visual feedback from the scientist.
+1. **Development (one-time per assay):** Because a multimodal LLM understands natural language and visual scenes together, a scientist can directly communicate the entire experimental context—the behavioral task design, metric arena layout, optics, distractors, and physical constraints—in a structured [Assay Specification (`spec.md`)](prompts/spec_scaffold.md). Inspecting representative frames alongside that specification, the agent encodes those domain priors into a tailored Python/OpenCV tracker with built-in self-calibration and QC overlays, refining edge cases through brief timestamped visual feedback.
 2. **Runtime (unlimited recordings):** Once validated, the resulting script is **frozen**. It runs entirely locally on a standard CPU using six pinned scientific Python packages—with **zero LLM or external API calls**, **$0 marginal cost**, and full code auditability.
 
 ---

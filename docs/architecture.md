@@ -10,11 +10,11 @@ Behavioral neuroscience assays vary wildly in camera geometry, illumination, are
 
 | Paradigm | Representative Tools | Strengths | Bottlenecks |
 |---|---|---|---|
-| **Supervised Pose Estimation** | DeepLabCut, SLEAP | Strong accuracy on complex body-part skeletons once trained | Requires hundreds of manually labeled frames, GPU training/inference, and retraining across camera/rig shifts |
+| **Supervised Pose Estimation** | DeepLabCut, SLEAP | Strong accuracy on complex body-part skeletons once trained | Requires hundreds of manually labeled frames, GPU training/inference, and retraining across camera/rig shifts; CNN keypoint detectors lack contextual understanding of behavioral task design, arena geometry, optics, or physical constraints |
 | **Runtime Foundation Models / Agents** | SAM2Mice, SuperAnimal, AmadeusGPT, BehaveAgent | Reduced per-assay training labels; interactive or multi-animal zero-shot masks | Heavy GPU footprint or ongoing LLM/VLM API cost per video; harder to audit or guarantee identical offline behavior across labs |
 | **Bespoke Classical CV** | ezTrack, custom OpenCV scripts | Fast, deterministic CPU execution; exact metric calibration; transparent math | High engineering barrier to build from scratch (lens distortion, wall glare, occlusion bridging) |
 
-**Spec2Track** bridges these paradigms: it uses a multimodal LLM **strictly during development** to author and visually verify a bespoke classical computer-vision script from a structured specification, then **freezes** that script so runtime execution requires no AI models, no GPUs, and no network access.
+**Spec2Track** bridges these paradigms: during development, the scientist communicates the full behavioral task design, arena geometry, optics, distractors, and physical constraints in natural language (`spec.md`) to a multimodal LLM, which visually inspects sample frames and compiles those priors into a bespoke classical computer-vision script—then **freezes** that script so runtime execution requires no AI models, no GPUs, and no network access.
 
 ---
 
