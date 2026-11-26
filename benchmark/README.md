@@ -1,0 +1,84 @@
+# Quantitative Benchmarking (`benchmark/`)
+
+Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** outputs against existing **DeepLabCut** (single- or multi-animal), **SLEAP** (`.analysis.csv`), and **blinded dual-rater human ground truth**—without treating DLC/SLEAP as ground truth.
+
+---
+
+## Overview
+
+| Tier | Purpose | Tool | Outputs |
+|---|---|---|---|
+| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
+| **Tier 2** | Stratified raw unannotated frames for blinded dual-rater human scoring + inter-rater noise floor | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json` |
+| **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication on large disagreements & one-sided dropouts | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json` (Wilson CIs + binomial test) |
+
+---
+
+## 1. Inspect Schemas & Bodyparts
+
+```bash
+python benchmark/eval_vs_dlc.py path/to/video_tracked.csv path/to/pose.csv --inspect
+```
+
+Auto-detects:
+- **Spec2Track assay presets:** `zfish_adult_okr`, `zfish_larval_okr_tail`, `pupil`, `open_field`, `h_box`, `looming`, `predation_mouse`, `predation_dunnart`, `zfish_rheotaxis`, `pole_descent`, and `custom`.
+- **Pose CSV formats:** Single-animal DLC (3-row header), multi-animal DLC (4-row header), SLEAP `.analysis.csv` (`frame_idx`, `<bp>.x`, `<bp>.y`, `<bp>.score`), and flat generic `<bp>_x`/`<bp>_y` CSVs.
+
+---
+
+## 2. Run Tier 1 Comparison + Export Tier 2 & Tier 3 Blinded Packets
+
+```bash
+python benchmark/eval_vs_dlc.py \
+    path/to/session_tracked.csv \
+    path/to/sessionDLC_or_SLEAP.csv \
+    --video path/to/session.avi \
+    --out-dir results/session_eval \
+    --min-likelihood 0.6 \
+    --export-tier2 60 \
+    --export-tier3 40
+```
+
+### Coordinate Options for Arena/Position Assays
+When comparing world-calibrated Spec2Track coordinates (`cm` or `mm`) against raw pixel DLC/SLEAP outputs, supply either a camera calibration homography or pixel scale:
+```bash
+python benchmark/eval_vs_dlc.py openfield_tracked.csv openfieldDLC.csv \
+    --spec-x x_cm --spec-y y_cm \
+    --dlc-bodyparts bodypart1,bodypart2,bodypart3 \
+    --homography calibration_H.json \
+    --out-dir results/open_field
+```
+Alternatively, pass `--px-per-unit <float>` or a JSON config via `--mapping config.json`.
+
+---
+
+## 3. Blinded Human Annotation & Unblinding Statistics
+
+### Tier 3 (Blinded A/B Disagreement Adjudication)
+Raters see identically styled side-by-side panels (`Method A` vs. `Method B`, randomly swapped per frame with zero method hints):
+```bash
+# 1. Launch GUI for rater1 (keys: 1/A = A better, 2/B = B better, 3/X = Both wrong, 4/U = Unscorable)
+python benchmark/adjudicate_blinded.py results/session_eval/tier3_blinded_manifest.csv --rater rater1
+
+# 2. Unblind & compute exact two-sided binomial p-value + 95% Wilson CIs
+python benchmark/adjudicate_blinded.py \
+    --summarize results/session_eval/tier3_scores_rater1.csv \
+    --key results/session_eval/tier3_key_DO_NOT_OPEN.csv \
+    --out-dir results/session_eval
+```
+
+### Tier 2 (Dual-Rater Human Ground Truth)
+```bash
+# 1. Two raters annotate raw randomized frames independently
+python benchmark/adjudicate_blinded.py results/session_eval/tier2_blinded_manifest.csv \
+    --mode tier2 --landmarks L_eye_post L_eye_ant R_eye_post R_eye_ant --rater rater1
+
+# 2. Unblind and compute Spec2Track-Human, DLC-Human, and Human1-Human2 noise floor
+python benchmark/adjudicate_blinded.py \
+    --score-tier2 results/session_eval/tier2_human_rater1.csv \
+    --rater2 results/session_eval/tier2_human_rater2.csv \
+    --key results/session_eval/tier2_key_DO_NOT_OPEN.csv \
+    --tier1 results/session_eval/tier1_frame_comparison.csv \
+    --eval-mode angle \
+    --out-dir results/session_eval
+```

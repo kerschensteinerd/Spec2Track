@@ -276,6 +276,10 @@ Spec2Track/
 │   ├── convert_avi_to_mp4.py             # Verified batch AVI -> H.264 MP4 converter
 │   ├── review_tracked_video.py           # Assay-adaptive QC reviewer & .md/PNG exporter
 │   └── edit_tracked_video.py             # Behavior-adaptive manual CSV/MP4 trajectory & tail editor
+├── benchmark/
+│   ├── README.md                         # Three-tier DLC/SLEAP + human validation workflow
+│   ├── eval_vs_dlc.py                    # Tier 1 concordance + Tier 2/3 blinded frame exporter
+│   └── adjudicate_blinded.py             # Blinded GUI scorer & unblinding stats CLI
 └── envs/
     ├── README.md
     ├── environment-core.yml              # Full Conda spec for tracking & benchmarking
@@ -286,8 +290,8 @@ Spec2Track/
 
 ## Roadmap & Manuscript Companion
 
-This repository accompanies an upcoming methods manuscript evaluating **Spec2Track** across multi-animal validation benchmarks, prompt-ablation trials (short vs. structured specifications and feedback turns), and independent-operator CPU reproducibility. Planned additions include:
+This repository accompanies an upcoming methods manuscript evaluating **Spec2Track** across multi-animal validation benchmarks, prompt-ablation trials (short vs. structured specifications and feedback turns), and independent-operator CPU reproducibility:
 
-- Sealed benchmark scoring, human inter-rater annotations, and DeepLabCut / SuperAnimal / classical-baseline comparison notebooks.
+- **Quantitative Evaluation Toolkit ([`benchmark/README.md`](benchmark/README.md)):** Full-session Tier 1 concordance against DeepLabCut/SLEAP outputs, Tier 2 stratified raw-frame export for dual-rater human ground truth, and Tier 3 identically styled blinded A/B adjudication of tracker disagreements.
 
 *Citation details will be added here upon preprint/publication release.*
