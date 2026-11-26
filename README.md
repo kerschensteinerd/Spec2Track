@@ -50,30 +50,133 @@ All ten assay pipelines below were developed from the specifications archived in
 
 ### Mice (6 Assays)
 
-| Assay | Arena / Viewpoint | Calibration & Key Mechanisms | Primary Readouts | Pipeline & Docs |
-|---|---|---|---|---|
-| **1. H-Box Foraging** | 3-zone arena (`20×20` refuge, `35×5` corridor, `15×15` feeder, `35 cm` walls); overhead wide-angle IR | 21-point 3D pinhole + radial distortion; auto `±30 px` camera-shift alignment; Viterbi wall-occlusion bridging | `(x, y)` in cm, compartment (`refuge`/`corridor`/`feeding_zone`), `visible_light`, `tracking_state` | [`assays/mice/h_box/`](assays/mice/h_box/README.md) · [`spec.md`](assays/mice/h_box/spec.md) |
-| **2. Open-Field Spotlight** | `50×50×50 cm` arena with lower-right spotlight; overhead wide-angle IR | Glare-robust `soft_l1` Sobel floor calibration; auto spotlight circle fit; epoch-aware `p90` drift correction | `(x, y)` in cm, `visible_light`, `tracking_state`, fitted spotlight geometry | [`assays/mice/open_field/`](assays/mice/open_field/README.md) · [`spec.md`](assays/mice/open_field/spec.md) |
-| **3. Head-Fixed Pupil** | Close-up side macro IR camera (left/right eye, varying angle & contrast) | Dual-band iris/cornea ROI; radial-gradient + glint-excluded RANSAC ellipse fit; non-interpolated blink masking | `pupil_diam_px`, ellipse axes/center, `tracking_state` (`visible`/`blink`), brightness-derived `visible_light` | [`assays/mice/pupil/`](assays/mice/pupil/README.md) · [`spec.md`](assays/mice/pupil/spec.md) |
-| **4. Pole Descent Visual Cliff** | `32×32 in` (`81.28×81.28 cm`) checkerboard box + vertical pole & cone; tilted overhead RGB | Automatic checkerboard corner detection (`CB_RMSE < 0.5 px`); 3D pose & shallow-quadrant ID; overhead light-glare rejection | `(x, y, z)` in cm, `angle_to_shallow_deg`, `region` (`pole`/`cone`/`surface`), `quadrant` (`shallow`/`deep`) | [`assays/mice/pole_descent/`](assays/mice/pole_descent/README.md) · [`spec.md`](assays/mice/pole_descent/spec.md) |
-| **5. Looming Escape** | `60×20 cm` Perspex arena with left threat zone & right red shelter; off-axis overhead red-light RGB | Perspective floor calibration; auto shelter dome & mirror-monitor detection; heading vector & velocity | `(x, y)` in cm, `speed_cm_s`, `heading_deg`, `distance_to_shelter_cm`, `stimulus` (`ON`/`OFF`) | [`assays/mice/looming/`](assays/mice/looming/README.md) · [`spec.md`](assays/mice/looming/spec.md) |
-| **6. Mouse-Cricket Predation** | `45×38 cm` arena with varied crops & reflective Perspex walls; overhead off-axis camera | Auto 3D pinhole + scale-invariant detection (`p95` bg); 4-cue circular heading + nose; jump-tolerant cricket Viterbi with mouse-head occlusion | Mouse torso/nose & cricket `(x, y)` in cm, speeds, `mouse_cricket_dist_cm`, `nose_cricket_dist_cm`, `heading_rel_cricket_deg`, `cricket_tracking_state` | [`assays/mice/predation/`](assays/mice/predation/README.md) · [`spec.md`](assays/mice/predation/spec.md) |
+<table width="100%">
+  <thead>
+    <tr>
+      <th width="22%" align="left">Assay</th>
+      <th width="23%" align="left">Setup &amp; Viewpoint</th>
+      <th width="35%" align="left">Calibration &amp; Key Mechanisms</th>
+      <th width="20%" align="left">Primary Readouts</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left" valign="top"><strong>1. H-Box Foraging</strong><br><a href="assays/mice/h_box/README.md">README</a> &middot; <a href="assays/mice/h_box/spec.md">spec</a> &middot; <a href="assays/mice/h_box/track_hbox.py">script</a></td>
+      <td align="left" valign="top">3-zone arena (20&times;20 cm refuge, 35&times;5 cm corridor, 15&times;15 cm feeder, 35 cm walls); overhead wide-angle IR</td>
+      <td align="left" valign="top">21-point 3D pinhole + radial distortion; auto &plusmn;30 px camera-shift alignment; Viterbi wall-occlusion bridging</td>
+      <td align="left" valign="top">Metric <code>(x, y)</code> in cm, compartment ID, light state, <code>tracking_state</code></td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>2. Open-Field Spotlight</strong><br><a href="assays/mice/open_field/README.md">README</a> &middot; <a href="assays/mice/open_field/spec.md">spec</a> &middot; <a href="assays/mice/open_field/track_openfield.py">script</a></td>
+      <td align="left" valign="top">50&times;50&times;50 cm arena with lower-right spotlight; overhead wide-angle IR</td>
+      <td align="left" valign="top">Glare-robust <code>soft_l1</code> Sobel floor calibration; auto spotlight circle fit; epoch-aware <code>p90</code> drift correction</td>
+      <td align="left" valign="top">Metric <code>(x, y)</code> in cm, light state, spotlight geometry, <code>tracking_state</code></td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>3. Head-Fixed Pupil</strong><br><a href="assays/mice/pupil/README.md">README</a> &middot; <a href="assays/mice/pupil/spec.md">spec</a> &middot; <a href="assays/mice/pupil/track_pupil.py">script</a></td>
+      <td align="left" valign="top">Close-up side macro IR camera (left/right eye, varying angle &amp; contrast)</td>
+      <td align="left" valign="top">Dual-band iris/cornea ROI; radial-gradient + glint-excluded RANSAC ellipse fit; non-interpolated blink masking</td>
+      <td align="left" valign="top">Pupil diameter (px), ellipse geometry, light stimulus trace, blink state</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>4. Pole Descent Visual Cliff</strong><br><a href="assays/mice/pole_descent/README.md">README</a> &middot; <a href="assays/mice/pole_descent/spec.md">spec</a> &middot; <a href="assays/mice/pole_descent/track_pole_descent.py">script</a></td>
+      <td align="left" valign="top">32&times;32 in (81.28&times;81.28 cm) checkerboard box with pole &amp; cone; tilted overhead RGB</td>
+      <td align="left" valign="top">Automatic checkerboard corner detection (<code>CB_RMSE &lt; 0.5 px</code>); 3D pose &amp; shallow-quadrant ID; overhead light-glare rejection</td>
+      <td align="left" valign="top">3D <code>(x, y, z)</code> in cm, angle to shallow, region (pole/cone/surface), quadrant</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>5. Looming Escape</strong><br><a href="assays/mice/looming/README.md">README</a> &middot; <a href="assays/mice/looming/spec.md">spec</a> &middot; <a href="assays/mice/looming/track_looming.py">script</a></td>
+      <td align="left" valign="top">60&times;20 cm Perspex arena with left threat zone &amp; right red shelter; off-axis red-light RGB</td>
+      <td align="left" valign="top">Perspective floor calibration; auto shelter dome &amp; mirror-monitor detection; reflection rejection &amp; heading solver</td>
+      <td align="left" valign="top">Metric <code>(x, y)</code>, speed, 360&deg; heading, distance to shelter, stimulus state</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>6. Mouse-Cricket Predation</strong><br><a href="assays/mice/predation/README.md">README</a> &middot; <a href="assays/mice/predation/spec.md">spec</a> &middot; <a href="assays/mice/predation/track_predation_mouse.py">script</a></td>
+      <td align="left" valign="top">45&times;38 cm arena with varied crops &amp; reflective Perspex walls; overhead off-axis camera</td>
+      <td align="left" valign="top">Auto 3D pinhole + scale-invariant detection (<code>p95</code> bg); 4-cue circular heading + nose; jump-tolerant cricket Viterbi with head occlusion</td>
+      <td align="left" valign="top">Mouse torso/nose &amp; cricket coords, speeds, bearing &amp; distances, occlusion state</td>
+    </tr>
+  </tbody>
+</table>
 
 ### Fat-Tailed Dunnart (1 Assay)
 
-| Assay | Arena / Viewpoint | Calibration & Key Mechanisms | Primary Readouts | Pipeline & Docs |
-|---|---|---|---|---|
-| **7. Dunnart-Cricket Predation** | `45×38 cm` arena with varied crops & camera angles; overhead RGB | Auto 3D pinhole (`soft_l1`); `p95` bg + motion-difference prey jumps; circular heading (pale ears + fat tail); head-assigned capture occlusion & jump interpolation | Dunnart torso/nose & cricket `(x, y)` in cm, speeds, `dunnart_cricket_dist_cm`, `nose_cricket_dist_cm`, `heading_rel_cricket_deg`, `cricket_tracking_state` (`occluded_by_dunnart`) | [`assays/dunnart/predation/`](assays/dunnart/predation/README.md) · [`spec.md`](assays/dunnart/predation/spec.md) |
+<table width="100%">
+  <thead>
+    <tr>
+      <th width="22%" align="left">Assay</th>
+      <th width="23%" align="left">Setup &amp; Viewpoint</th>
+      <th width="35%" align="left">Calibration &amp; Key Mechanisms</th>
+      <th width="20%" align="left">Primary Readouts</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left" valign="top"><strong>7. Dunnart-Cricket Predation</strong><br><a href="assays/dunnart/predation/README.md">README</a> &middot; <a href="assays/dunnart/predation/spec.md">spec</a> &middot; <a href="assays/dunnart/predation/track_predation_dunnart.py">script</a></td>
+      <td align="left" valign="top">45&times;38 cm arena with varied crops &amp; camera angles; overhead RGB</td>
+      <td align="left" valign="top">Auto 3D pinhole (<code>soft_l1</code>); <code>p95</code> bg + motion-difference prey jumps; pale-ear + fat-tail heading; head-assigned capture occlusion &amp; jump interpolation</td>
+      <td align="left" valign="top">Dunnart torso/nose &amp; cricket coords, speeds, bearing &amp; distances, capture state</td>
+    </tr>
+  </tbody>
+</table>
 
 ### Zebrafish (3 Assays)
 
-| Assay | Arena / Viewpoint | Calibration & Key Mechanisms | Primary Readouts | Pipeline & Docs |
-|---|---|---|---|---|
-| **8. Larval Zebrafish Rheotaxis** | Flow chamber (`~29 mm` wide, woven front/back mesh, static 0–10 s → flow 10–20 s); `500 fps` overhead mono (`0.0313253 mm/px`) | Auto wall & mesh calibration; dual static/flow `p90` bg + meniscus removal; bilateral eye-pair lock with soft wall margin & reflection rejection; 72-bin Global Heading Viterbi; wave-invariant 9-pt tail midline | `(head_x_mm, head_y_mm)`, eyes, `heading_rel_flow_deg`, `tail_0..8` `(x, y)`, `tail_length_mm`, `tail_tip_angle_deg`, curvature, `water_flow`, state flags | [`assays/zebrafish/zfish_rheotaxis/`](assays/zebrafish/zfish_rheotaxis/README.md) · [`spec.md`](assays/zebrafish/zfish_rheotaxis/spec.md) |
-| **9. Larval Zebrafish OKR & Tail** | Agarose-embedded head/eyes-free dorsal brightfield (`.avi`); varying camera position & magnification (`IOD ≈ 55–117 px`) | White sync-flash masking (`NaN`); rigid stage-flex compensation; masked ZNCC eye rotation (3 landmarks/eye); hybrid proximal-cantilever + isotropic distal arclength beam DP (`tail_0..8`) | `left_eye_rel_deg`, `right_eye_rel_deg`, `conjugate_eye_angle_deg`, `eye_vergence_deg`, `tail_0..8`, `tail_length_iod`, `tail_tip_angle_deg`, `tail_bend_sum_deg`, curvature | [`assays/zebrafish/zfish_larval_okr_tail/`](assays/zebrafish/zfish_larval_okr_tail/README.md) · [`spec.md`](assays/zebrafish/zfish_larval_okr_tail/spec.md) |
-| **10. Adult Zebrafish OKR** | Agarose-embedded adult head/eyes-free dorsal brightfield (`.avi`); varying mag (`IOD ≈ 380–675 px`), glare, flashes & struggles | Zero-DC eye-masked 3-DOF rigid head ECC; sync-flash & `struggle` gating (`NaN`) with FFT head re-locking; oriented iris-chord asymmetric half-ellipse (`b_rpe ≈ 0.62a`, `b_cor ≈ 0.36a`) polar tracking | `head_dx_px`, `head_dy_px`, `head_dtheta_deg`, `left_eye_rel_deg`, `right_eye_rel_deg`, `conjugate_eye_angle_deg`, `eye_vergence_deg`, `head_corr`, state flags | [`assays/zebrafish/zfish_adult_okr/`](assays/zebrafish/zfish_adult_okr/README.md) · [`spec.md`](assays/zebrafish/zfish_adult_okr/spec.md) |
+<table width="100%">
+  <thead>
+    <tr>
+      <th width="22%" align="left">Assay</th>
+      <th width="23%" align="left">Setup &amp; Viewpoint</th>
+      <th width="35%" align="left">Calibration &amp; Key Mechanisms</th>
+      <th width="20%" align="left">Primary Readouts</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left" valign="top"><strong>8. Larval Zebrafish Rheotaxis</strong><br><a href="assays/zebrafish/zfish_rheotaxis/README.md">README</a> &middot; <a href="assays/zebrafish/zfish_rheotaxis/spec.md">spec</a> &middot; <a href="assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py">script</a></td>
+      <td align="left" valign="top">Flow chamber (~29 mm wide, woven mesh, static &rarr; flow at 10 s); 500 fps overhead mono (0.0313 mm/px)</td>
+      <td align="left" valign="top">Auto wall &amp; mesh calibration; dual static/flow <code>p90</code> bg + meniscus removal; bilateral eye lock; 72-bin Global Heading Viterbi; wave-invariant 9-pt tail</td>
+      <td align="left" valign="top">Head &amp; eyes (mm), heading vs. flow, 9-pt tail midline, tip bend, curvature, flow state</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>9. Larval Zebrafish OKR &amp; Tail</strong><br><a href="assays/zebrafish/zfish_larval_okr_tail/README.md">README</a> &middot; <a href="assays/zebrafish/zfish_larval_okr_tail/spec.md">spec</a> &middot; <a href="assays/zebrafish/zfish_larval_okr_tail/track_zfish_larval_okr_tail.py">script</a></td>
+      <td align="left" valign="top">Agarose-embedded head/eyes-free dorsal brightfield (<code>.avi</code>); varying pos &amp; mag (IOD 55&ndash;117 px)</td>
+      <td align="left" valign="top">White sync-flash masking (<code>NaN</code>); rigid stage-flex compensation; masked ZNCC eye rotation; hybrid cantilever + isotropic distal arclength beam DP</td>
+      <td align="left" valign="top">Bilateral eye angles, conjugate gaze, vergence, 9-pt tail midline, tip bend, curvature</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>10. Adult Zebrafish OKR</strong><br><a href="assays/zebrafish/zfish_adult_okr/README.md">README</a> &middot; <a href="assays/zebrafish/zfish_adult_okr/spec.md">spec</a> &middot; <a href="assays/zebrafish/zfish_adult_okr/track_zfish_adult_okr.py">script</a></td>
+      <td align="left" valign="top">Agarose-embedded adult head/eyes-free dorsal brightfield (<code>.avi</code>); IOD 380&ndash;675 px, glare, flashes &amp; struggles</td>
+      <td align="left" valign="top">Zero-DC eye-masked 3-DOF head ECC; sync-flash &amp; struggle gating (<code>NaN</code>) with FFT head re-lock; oriented iris-chord half-ellipse polar eye tracking</td>
+      <td align="left" valign="top">3-DOF head pose &amp; shift, bilateral eye angles, conjugate gaze, vergence, velocities</td>
+    </tr>
+  </tbody>
+</table>
 
-> **Repository utilities ([`utils/`](utils/README.md)):** [`convert_avi_to_mp4.py`](utils/convert_avi_to_mp4.py) provides verified batch `.avi` → H.264 `.mp4` conversion; [`review_tracked_video.py`](utils/review_tracked_video.py) automatically adapts tags, event jumpers, and telemetry to the detected assay and tracked structures while exporting `.md` + PNG contact-sheet feedback; and [`edit_tracked_video.py`](utils/edit_tracked_video.py) provides universal schema-adaptive manual keypoint/polyline editing with `_edited.csv` export and `_tracked.mp4` updates.
+### Shared Utilities ([`utils/`](utils/README.md))
+
+<table width="100%">
+  <thead>
+    <tr>
+      <th width="26%" align="left">Tool</th>
+      <th width="74%" align="left">Purpose &amp; Key Features</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left" valign="top"><a href="utils/convert_avi_to_mp4.py"><code>convert_avi_to_mp4.py</code></a></td>
+      <td align="left" valign="top">Verified batch <code>.avi</code> &rarr; H.264 <code>.mp4</code> converter with embedded GUI, parallel workers, <code>--skip-existing</code>, and frame-count/pixel verification.</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><a href="utils/review_tracked_video.py"><code>review_tracked_video.py</code></a></td>
+      <td align="left" valign="top">Assay-adaptive QC viewer for <code>*_tracked.mp4</code> videos with schema-detected quick tags, event jumpers, live telemetry, and <code>_feedback.md</code> + PNG contact-sheet export.</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><a href="utils/edit_tracked_video.py"><code>edit_tracked_video.py</code></a></td>
+      <td align="left" valign="top">Universal behavior-adaptive trajectory, ellipse, and polyline editor writing <code>_edited.csv</code> and updating <code>_tracked.mp4</code> via native <code>--from-csv</code> re-rendering or overlay patching.</td>
+    </tr>
+  </tbody>
+</table>
 
 ---
 

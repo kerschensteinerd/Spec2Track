@@ -24,15 +24,64 @@ See the [Workflow Guide](../docs/workflow_guide.md) for the full step-by-step pr
 
 Notice how the specifications evolved from concise early descriptions to the full structured scaffold:
 
-| Species | Assay | Format | Key Constraints Specified | Spec File |
-|---|---|---|---|---|
-| **Mice** | **H-Box Foraging** | Early free-form spec | 3-compartment metric layout, 35 cm walls, wide-angle distortion, IR + visible light, occlusion bridging | [`assays/mice/h_box/spec.md`](../assays/mice/h_box/spec.md) |
-| **Mice** | **Open-Field Spotlight** | Early free-form spec | Multi-chunk concatenation, 50 × 50 × 50 cm arena, lower-right spotlight, dual-panel movie + CSV | [`assays/mice/open_field/spec.md`](../assays/mice/open_field/spec.md) |
-| **Mice** | **Head-Fixed Pupil** | Structured scaffold | Both eyes, blink = `NaN` (no interpolation), corneal glint exclusion, brightness-derived stimulus trace | [`assays/mice/pupil/spec.md`](../assays/mice/pupil/spec.md) |
-| **Mice** | **Pole Descent Visual Cliff** | Structured scaffold + GUI | Imperial-to-metric 3D box/pole/cone geometry, checkerboard pose, depth-coded schematic, GUI + CLI | [`assays/mice/pole_descent/spec.md`](../assays/mice/pole_descent/spec.md) |
-| **Mice** | **Looming Escape** | Structured scaffold + GUI | 60 × 20 cm Perspex arena, mirror-reflected stimulus sync, heading vector, novel object & shelter adaptation | [`assays/mice/looming/spec.md`](../assays/mice/looming/spec.md) |
-| **Mice** | **Mouse-Cricket Predation** | Structured scaffold + GUI | 45 × 38 cm arena, multi-target (mouse torso/head + cricket), varied crops & wall reflections, head-assigned mouse occlusion | [`assays/mice/predation/spec.md`](../assays/mice/predation/spec.md) |
-| **Dunnart** | **Dunnart-Cricket Predation** | Structured scaffold + GUI | 45 × 38 cm arena, fat-tailed dunnart + cricket, capture occlusion (`occluded_by_dunnart`), mid-jump interpolation | [`assays/dunnart/predation/spec.md`](../assays/dunnart/predation/spec.md) |
-| **Zebrafish** | **Larval Zebrafish Rheotaxis** | Structured scaffold + GUI | 500 fps flow chamber (`0.0313253 mm/px`), 0–10 s static → 10–20 s flow meniscus, bilateral eyes, 9-pt tail midline & boundary exits | [`assays/zebrafish/zfish_rheotaxis/spec.md`](../assays/zebrafish/zfish_rheotaxis/spec.md) |
-| **Zebrafish** | **Larval Zebrafish OKR & Tail** | Structured scaffold + GUI | Agarose-embedded head/eyes-free brightfield (`.avi`), varying mag (`IOD`), sync flashes (`NaN`), eye-only masked rotation & distal tail flicks | [`assays/zebrafish/zfish_larval_okr_tail/spec.md`](../assays/zebrafish/zfish_larval_okr_tail/spec.md) |
-| **Zebrafish** | **Adult Zebrafish OKR** | Structured scaffold + GUI | Agarose-embedded adult head/eyes-free brightfield (`.avi`), zero-DC 3-DOF rigid head + FFT post-struggle re-lock, oriented iris-chord half-ellipse eyes | [`assays/zebrafish/zfish_adult_okr/spec.md`](../assays/zebrafish/zfish_adult_okr/spec.md) |
+<table width="100%">
+  <thead>
+    <tr>
+      <th width="26%" align="left">Assay &amp; Spec</th>
+      <th width="18%" align="left">Format</th>
+      <th width="56%" align="left">Key Constraints Specified</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left" valign="top"><strong>H-Box Foraging</strong> (Mice)<br><a href="../assays/mice/h_box/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Early free-form spec</td>
+      <td align="left" valign="top">3-compartment metric layout, 35 cm walls, wide-angle distortion, IR + visible light, occlusion bridging</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Open-Field Spotlight</strong> (Mice)<br><a href="../assays/mice/open_field/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Early free-form spec</td>
+      <td align="left" valign="top">Multi-chunk concatenation, 50&times;50&times;50 cm arena, lower-right spotlight, dual-panel movie + CSV</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Head-Fixed Pupil</strong> (Mice)<br><a href="../assays/mice/pupil/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold</td>
+      <td align="left" valign="top">Both eyes, blink = <code>NaN</code> (no interpolation), corneal glint exclusion, brightness-derived stimulus trace</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Pole Descent Visual Cliff</strong> (Mice)<br><a href="../assays/mice/pole_descent/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold + GUI</td>
+      <td align="left" valign="top">Imperial-to-metric 3D box/pole/cone geometry, checkerboard pose, depth-coded schematic, GUI + CLI</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Looming Escape</strong> (Mice)<br><a href="../assays/mice/looming/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold + GUI</td>
+      <td align="left" valign="top">60&times;20 cm Perspex arena, mirror-reflected stimulus sync, heading vector, novel object &amp; shelter adaptation</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Mouse-Cricket Predation</strong> (Mice)<br><a href="../assays/mice/predation/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold + GUI</td>
+      <td align="left" valign="top">45&times;38 cm arena, multi-target (mouse torso/head + cricket), varied crops &amp; wall reflections, head-assigned occlusion</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Dunnart-Cricket Predation</strong> (Dunnart)<br><a href="../assays/dunnart/predation/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold + GUI</td>
+      <td align="left" valign="top">45&times;38 cm arena, fat-tailed dunnart + cricket, capture occlusion (<code>occluded_by_dunnart</code>), mid-jump interpolation</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Larval Zebrafish Rheotaxis</strong> (Zebrafish)<br><a href="../assays/zebrafish/zfish_rheotaxis/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold + GUI</td>
+      <td align="left" valign="top">500 fps flow chamber (0.0313253 mm/px), 0&ndash;10 s static &rarr; 10&ndash;20 s flow meniscus, bilateral eyes, 9-pt tail midline &amp; boundary exits</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Larval Zebrafish OKR &amp; Tail</strong> (Zebrafish)<br><a href="../assays/zebrafish/zfish_larval_okr_tail/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold + GUI</td>
+      <td align="left" valign="top">Agarose-embedded head/eyes-free brightfield (<code>.avi</code>), varying mag (IOD), sync flashes (<code>NaN</code>), eye-only masked rotation &amp; distal tail flicks</td>
+    </tr>
+    <tr>
+      <td align="left" valign="top"><strong>Adult Zebrafish OKR</strong> (Zebrafish)<br><a href="../assays/zebrafish/zfish_adult_okr/spec.md"><code>spec.md</code></a></td>
+      <td align="left" valign="top">Structured scaffold + GUI</td>
+      <td align="left" valign="top">Agarose-embedded adult head/eyes-free brightfield (<code>.avi</code>), zero-DC 3-DOF rigid head + FFT post-struggle re-lock, oriented iris-chord half-ellipse eyes</td>
+    </tr>
+  </tbody>
+</table>
