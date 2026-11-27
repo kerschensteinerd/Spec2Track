@@ -183,7 +183,7 @@ def _extract_human_quantity(df: pd.DataFrame, eval_mode: str) -> np.ndarray:
 def score_tier2(
     r1_csv: Path,
     key_csv: Path,
-    tier1_csv: Path,
+    tier1_csv: Optional[Path],
     eval_mode: str,
     r2_csv: Optional[Path] = None,
     out_dir: Optional[Path] = None,
@@ -191,16 +191,103 @@ def score_tier2(
     """Unblind Tier 2 human landmarks and compute tracker errors + human noise floor."""
     r1 = pd.read_csv(r1_csv)
     key = pd.read_csv(key_csv)
-    t1 = pd.read_csv(tier1_csv)
 
-    m1 = key.merge(r1, on="item_id", how="inner").merge(t1, on="frame", how="inner")
+    m1 = key.merge(r1, on="item_id", how="inner")
+    if tier1_csv is not None:
+        t1 = pd.read_csv(tier1_csv)
+        merge_keys = [c for c in ("video_folder", "frame") if c in m1.columns and c in t1.columns]
+        if not merge_keys:
+            merge_keys = ["frame"]
+        m1 = m1.merge(t1, on=merge_keys, how="inner", suffixes=("", "_t1"))
     if m1.empty:
-        raise ValueError("No overlapping item_id/frame rows across Tier 2 files and tier1_frame_comparison.csv.")
+        raise ValueError("No overlapping item_id/frame rows across Tier 2 files.")
 
     out: Dict[str, Any] = {"eval_mode": eval_mode, "n_items": len(m1)}
-    details = m1[["item_id", "frame"]].copy()
+    base_cols = [c for c in ("item_id", "video_folder", "species", "frame") if c in m1.columns]
+    details = m1[base_cols].copy()
 
-    if eval_mode == "angle":
+    if eval_mode == "multi_point":
+        landmarks = sorted(c[:-2] for c in r1.columns if c.endswith("_x") and f"{c[:-2]}_y" in r1.columns)
+        if not landmarks:
+            raise ValueError("No <landmark>_x / <landmark>_y columns found in rater 1 CSV.")
+        has_scale = "px_per_cm" in m1.columns
+        px_per_cm = pd.to_numeric(m1["px_per_cm"], errors="coerce").to_numpy(dtype=float) if has_scale else np.full(len(m1), np.nan)
+        r2 = pd.read_csv(r2_csv) if r2_csv is not None else None
+        per_lm: Dict[str, Any] = {}
+
+        for lm in landmarks:
+            hx = pd.to_numeric(m1[f"{lm}_x"], errors="coerce").to_numpy(dtype=float)
+            hy = pd.to_numeric(m1[f"{lm}_y"], errors="coerce").to_numpy(dtype=float)
+            hv = np.isfinite(hx) & np.isfinite(hy)
+            lm_res: Dict[str, Any] = {"n_human1_valid": int(hv.sum())}
+
+            for tag, prefix in (("spec2track_vs_human1", "spec"), ("dlc_vs_human1", "dlc")):
+                cx, cy = f"{prefix}_{lm}_px_x", f"{prefix}_{lm}_px_y"
+                if cx not in m1.columns or cy not in m1.columns:
+                    continue
+                px = pd.to_numeric(m1[cx], errors="coerce").to_numpy(dtype=float)
+                py = pd.to_numeric(m1[cy], errors="coerce").to_numpy(dtype=float)
+                valid = hv & np.isfinite(px) & np.isfinite(py)
+                if int(valid.sum()) >= 1:
+                    d_px = np.hypot(px[valid] - hx[valid], py[valid] - hy[valid])
+                    stats_d: Dict[str, Any] = {
+                        "n_valid": int(valid.sum()),
+                        "median_err_px": round(float(np.median(d_px)), 4),
+                        "mae_px": round(float(np.mean(d_px)), 4),
+                        "rmse_px": round(float(np.sqrt(np.mean(d_px ** 2))), 4),
+                        "p95_err_px": round(float(np.percentile(d_px, 95)), 4),
+                    }
+                    details[f"{lm}_{tag}_px"] = np.nan
+                    details.loc[valid, f"{lm}_{tag}_px"] = d_px
+                    sc_v = valid & np.isfinite(px_per_cm) & (px_per_cm > 0)
+                    if int(sc_v.sum()) >= 1:
+                        d_cm = np.hypot(px[sc_v] - hx[sc_v], py[sc_v] - hy[sc_v]) / px_per_cm[sc_v]
+                        stats_d.update({
+                            "median_err_cm": round(float(np.median(d_cm)), 4),
+                            "mae_cm": round(float(np.mean(d_cm)), 4),
+                            "rmse_cm": round(float(np.sqrt(np.mean(d_cm ** 2))), 4),
+                            "p95_err_cm": round(float(np.percentile(d_cm, 95)), 4),
+                        })
+                        details[f"{lm}_{tag}_cm"] = np.nan
+                        details.loc[sc_v, f"{lm}_{tag}_cm"] = d_cm
+                    lm_res[tag] = stats_d
+
+            if r2 is not None and f"{lm}_x" in r2.columns and f"{lm}_y" in r2.columns:
+                m12 = m1[["item_id", f"{lm}_x", f"{lm}_y"]].merge(
+                    r2[["item_id", f"{lm}_x", f"{lm}_y"]], on="item_id", suffixes=("_r1", "_r2")
+                )
+                if not m12.empty:
+                    q1x = pd.to_numeric(m12[f"{lm}_x_r1"], errors="coerce").to_numpy(dtype=float)
+                    q1y = pd.to_numeric(m12[f"{lm}_y_r1"], errors="coerce").to_numpy(dtype=float)
+                    q2x = pd.to_numeric(m12[f"{lm}_x_r2"], errors="coerce").to_numpy(dtype=float)
+                    q2y = pd.to_numeric(m12[f"{lm}_y_r2"], errors="coerce").to_numpy(dtype=float)
+                    vv = np.isfinite(q1x) & np.isfinite(q1y) & np.isfinite(q2x) & np.isfinite(q2y)
+                    if int(vv.sum()) >= 1:
+                        hd_px = np.hypot(q1x[vv] - q2x[vv], q1y[vv] - q2y[vv])
+                        nf: Dict[str, Any] = {
+                            "n_valid": int(vv.sum()),
+                            "median_err_px": round(float(np.median(hd_px)), 4),
+                            "mae_px": round(float(np.mean(hd_px)), 4),
+                            "rmse_px": round(float(np.sqrt(np.mean(hd_px ** 2))), 4),
+                            "p95_err_px": round(float(np.percentile(hd_px, 95)), 4),
+                        }
+                        if has_scale:
+                            sc_map = m1.set_index("item_id")["px_per_cm"]
+                            sc12 = pd.to_numeric(m12["item_id"].map(sc_map), errors="coerce").to_numpy(dtype=float)
+                            sc_vv = vv & np.isfinite(sc12) & (sc12 > 0)
+                            if int(sc_vv.sum()) >= 1:
+                                hd_cm = np.hypot(q1x[sc_vv] - q2x[sc_vv], q1y[sc_vv] - q2y[sc_vv]) / sc12[sc_vv]
+                                nf.update({
+                                    "median_err_cm": round(float(np.median(hd_cm)), 4),
+                                    "mae_cm": round(float(np.mean(hd_cm)), 4),
+                                    "rmse_cm": round(float(np.sqrt(np.mean(hd_cm ** 2))), 4),
+                                    "p95_err_cm": round(float(np.percentile(hd_cm, 95)), 4),
+                                })
+                        lm_res["human1_vs_human2_noise_floor"] = nf
+            per_lm[lm] = lm_res
+        out["landmarks"] = per_lm
+
+    elif eval_mode == "angle":
         h1 = _extract_human_quantity(m1, "angle")
         spec_col = next((c for c in ("spec_conjugate_eye_deg", "spec_left_eye_deg", "spec_right_eye_deg") if c in m1.columns), None)
         dlc_col = next((c for c in ("dlc_conjugate_eye_deg", "dlc_left_eye_deg", "dlc_right_eye_deg") if c in m1.columns), None)
@@ -587,8 +674,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--score-tier2", type=Path, default=None, help="Tier 2 human rater 1 CSV to unblind & score")
     ap.add_argument("--rater2", type=Path, default=None, help="Optional Tier 2 human rater 2 CSV for inter-rater noise floor")
     ap.add_argument("--key", type=Path, default=None, help="Corresponding *_key_DO_NOT_OPEN.csv")
-    ap.add_argument("--tier1", type=Path, default=None, help="tier1_frame_comparison.csv (required for --score-tier2)")
-    ap.add_argument("--eval-mode", choices=("point", "angle"), default="angle", help="Tier 2 scoring geometry (point or angle)")
+    ap.add_argument("--tier1", type=Path, default=None, help="tier1_frame_comparison.csv (optional if key already embeds coords in multi_point mode)")
+    ap.add_argument("--eval-mode", choices=("point", "angle", "multi_point"), default="angle", help="Tier 2 scoring geometry (point, angle, or multi_point)")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for summaries")
     return ap
 
@@ -606,8 +693,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.score_tier2 is not None:
-        if args.key is None or args.tier1 is None:
-            print("[ERROR] --key and --tier1 are required with --score-tier2.", file=sys.stderr)
+        if args.key is None:
+            print("[ERROR] --key is required with --score-tier2.", file=sys.stderr)
+            return 1
+        if args.eval_mode != "multi_point" and args.tier1 is None:
+            print("[ERROR] --tier1 is required with --score-tier2 for point/angle modes.", file=sys.stderr)
             return 1
         sm = score_tier2(args.score_tier2, args.key, args.tier1, args.eval_mode, args.rater2, args.out_dir)
         print(json.dumps(sm, indent=2))

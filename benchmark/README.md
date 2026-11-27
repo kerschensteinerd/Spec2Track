@@ -8,7 +8,7 @@ Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** o
 
 | Tier | Purpose | Tool | Outputs |
 |---|---|---|---|
-| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
+| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
 | **Tier 2** | Stratified raw unannotated frames for blinded dual-rater human scoring + inter-rater noise floor | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json` |
 | **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication on large disagreements & one-sided dropouts | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json` (Wilson CIs + binomial test) |
 
@@ -81,4 +81,36 @@ python benchmark/adjudicate_blinded.py \
     --tier1 results/session_eval/tier1_frame_comparison.csv \
     --eval-mode angle \
     --out-dir results/session_eval
+```
+
+---
+
+## 4. Multi-Session Predation Suite (`eval_predation.py`, Dunnarts + Mice)
+
+Evaluates all `predation_dunnart_*` and `predation_mouse_*` folders strictly up to `capture_frame.txt`, harmonizing DLC pixels through each video's 3D arena calibration (`Z = 1.5 cm` predator, `Z = 0.0 cm` cricket) and applying identical Johnson et al. (2021) / Krizan et al. (2024) epoch definitions (`contact < 4 cm`, `approach` speed `> 10 cm/s` & closing rate `> 7 cm/s`):
+
+```bash
+# 1. Run Tier 1 concordance + export 80 Tier 2 frames & 50 Tier 3 blinded A/B pairs
+python benchmark/eval_predation.py --predation-dir ../predation
+
+# 2. Blinded Tier 2 landmark clicking (predator torso, nose, cricket)
+python benchmark/adjudicate_blinded.py \
+    ../predation/benchmark_results/tier2_blinded/tier2_blinded_manifest.csv \
+    --mode tier2 --landmarks predator_torso predator_nose cricket --rater rater1
+
+# 3. Unblind multi-video Tier 2 accuracy in px & cm (no separate --tier1 needed)
+python benchmark/adjudicate_blinded.py \
+    --score-tier2 ../predation/benchmark_results/tier2_blinded/tier2_human_rater1.csv \
+    --rater2 ../predation/benchmark_results/tier2_blinded/tier2_human_rater2.csv \
+    --key ../predation/benchmark_results/tier2_blinded/tier2_key_DO_NOT_OPEN.csv \
+    --eval-mode multi_point \
+    --out-dir ../predation/benchmark_results/tier2_blinded
+
+# 4. Blinded Tier 3 A/B adjudication & unblinding
+python benchmark/adjudicate_blinded.py \
+    ../predation/benchmark_results/tier3_blinded/tier3_blinded_manifest.csv --rater rater1
+python benchmark/adjudicate_blinded.py \
+    --summarize ../predation/benchmark_results/tier3_blinded/tier3_scores_rater1.csv \
+    --key ../predation/benchmark_results/tier3_blinded/tier3_key_DO_NOT_OPEN.csv \
+    --out-dir ../predation/benchmark_results/tier3_blinded
 ```
