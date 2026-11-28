@@ -4,10 +4,10 @@ Spec2Track Benchmark — Cross-Assay Physical & Contextual Plausibility Audit
 =========================================================================
 
 Quantifies physical and contextual violations across all 4 calibrated 2D/3D
-spatial assays (36 sessions, ~2.6M frames):
+spatial assays (36 sessions, ~2.62M frames):
   1. H-Box Foraging (`h_box_1..6`, 30 fps)
   2. Open-Field Spotlight (`open_field_1..11`, 15 fps, stutter-aware via FrameTimestamps.csv)
-  3. Looming Escape (`looming_1..10`, ~29.97 fps)
+  3. Looming Escape (`looming_1..9`, ~29.8 fps, untrimmed full recordings)
   4. Predator–Prey Capture (`predation_dunnart_1..5` + `predation_mouse_1..5`, 30 fps,
      predator torso & cricket separately)
 
@@ -504,34 +504,58 @@ def audit_openfield(
 def audit_looming(
     ws: Path,
     thresholds: List[float],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     loom_dir = ws / "looming"
     tl = _load_mod("spec2track_looming_pp", SPEC_ROOT / "assays/mice/looming/track_looming.py")
     folders = sorted([d for d in loom_dir.glob("looming_*") if d.is_dir()], key=_folder_sort_key)
     per_session: List[Dict[str, Any]] = []
     sweep_map: Dict[float, List[Dict[str, Any]]] = {}
+    proof_looming: Optional[Dict[str, Any]] = None
+    best_proof_score = -1.0
 
     print(f"[Plausibility] Auditing Looming...")
     d_fn = lambda x, y: dist_outside_rect(x, y, 60.0, 20.0)
     for folder in folders:
         t1_csv = loom_dir / "benchmark_results" / "per_video" / f"{folder.name}_tier1_frames.csv"
-        raw_mp4s = [p for p in folder.glob("*.mp4") if not p.name.startswith("Trim_") and not p.name.endswith("_tracked.mp4") and not p.name.startswith("._")]
-        dlc_csvs = [p for p in folder.glob("*DLC*.csv") if not p.name.startswith("._")]
-        if not t1_csv.is_file() or not raw_mp4s or not dlc_csvs:
+        raw_mp4s = sorted(
+            p for p in folder.glob("*.mp4")
+            if not p.name.startswith("Trim_") and not p.name.endswith("_tracked.mp4") and not p.name.startswith("._")
+        )
+        if not t1_csv.is_file() or not raw_mp4s:
+            continue
+        raw_vid = raw_mp4s[0]
+        stem = raw_vid.stem
+
+        full_dlc = sorted(
+            p for p in (list(folder.glob(f"{stem}DLC*.csv")) + list(folder.glob(f"{stem}DeepCut*.csv")))
+            if not p.name.startswith("._") and not p.name.startswith("Trim_")
+        )
+        trim_dlc = sorted(
+            p for p in (list(folder.glob("Trim_*DLC*.csv")) + list(folder.glob("Trim_*DeepCut*.csv")))
+            if not p.name.startswith("._")
+        )
+        if full_dlc:
+            dlc_csv = full_dlc[0]
+            use_full = True
+        elif trim_dlc:
+            dlc_csv = trim_dlc[0]
+            use_full = False
+        else:
             continue
 
         t1_df = pd.read_csv(t1_csv)
         sx = pd.to_numeric(t1_df["spec_x_cm"], errors="coerce").to_numpy(float)
         sy = pd.to_numeric(t1_df["spec_y_cm"], errors="coerce").to_numpy(float)
-        trim_idx = t1_df["trim_frame"].to_numpy(int)
+        frames = t1_df["frame"].to_numpy(int)
+        idx_col = frames if use_full else t1_df["trim_frame"].to_numpy(int)
 
-        raw_vid = raw_mp4s[0]
         bg_p95, w, h, fps_full, n_frames_full, mirror_bbox, mirror_roi = tl.extract_background_and_mirror(raw_vid)
         cal = tl.calibrate_arena(bg_p95, w, h, fps_full, n_frames_full, mirror_bbox, mirror_roi)
+        fps_eval = float(fps_full) if use_full else 29.97
 
-        _, dlc_frames, parts = load_pose_csv(dlc_csvs[0])
+        _, dlc_frames, parts = load_pose_csv(dlc_csv)
         row_map = {int(f): idx for idx, f in enumerate(dlc_frames)}
-        sel = np.array([row_map[int(tf)] for tf in trim_idx], dtype=int)
+        sel = np.array([row_map[int(fi)] for fi in idx_col], dtype=int)
 
         bdf = parts["objectA"]
         px_x = bdf["x"].to_numpy(float)[sel]
@@ -539,7 +563,37 @@ def audit_looming(
         lk = bdf["likelihood"].to_numpy(float)[sel]
         wxy = tl.unproject_img_to_world(np.column_stack([px_x, px_y]), cal.params, z_plane=tl.MOUSE_Z_CM)
 
-        sp_st = compute_trajectory_violations(sx, sy, d_fn, 29.97)
+        # Look for clear high-confidence out-of-arena wall-reflection proof frame
+        l09_ok = np.isfinite(wxy[:, 0]) & np.isfinite(wxy[:, 1]) & (lk >= 0.90)
+        l_out = np.where(l09_ok, d_fn(wxy[:, 0], wxy[:, 1]), 0.0)
+        l_err = np.where(l09_ok & np.isfinite(sx), np.hypot(wxy[:, 0] - sx, wxy[:, 1] - sy), 0.0)
+        cand = np.where(l09_ok & (l_out > 4.0) & (l_err > 8.0) & np.isfinite(sx))[0]
+        if len(cand) == 0:
+            cand = np.where(l09_ok & (l_out > 1.5) & np.isfinite(sx))[0]
+        if len(cand):
+            bi = int(cand[np.argmax(l_out[cand] * 5.0 + l_err[cand])])
+            sc = float(l_out[bi] * 5.0 + l_err[bi])
+            if sc > best_proof_score:
+                raw_f = int(frames[bi])
+                cap = cv2.VideoCapture(str(raw_vid))
+                cap.set(cv2.CAP_PROP_POS_FRAMES, raw_f)
+                ok_im, img = cap.read()
+                cap.release()
+                if ok_im and img is not None:
+                    best_proof_score = sc
+                    sp_px = tl.project_world_to_img(np.array([[sx[bi], sy[bi]]]), cal.params, z_plane=tl.MOUSE_Z_CM)[0]
+                    proof_looming = {
+                        "session": folder.name,
+                        "frame": raw_f,
+                        "dlc_d_out_cm": float(l_out[bi]),
+                        "dlc_err_cm": float(l_err[bi]),
+                        "dlc_like": float(lk[bi]),
+                        "spec_px": [float(sp_px[0]), float(sp_px[1])],
+                        "dlc_px": [float(px_x[bi]), float(px_y[bi])],
+                        "image_rgb": cv2.cvtColor(img, cv2.COLOR_BGR2RGB),
+                    }
+
+        sp_st = compute_trajectory_violations(sx, sy, d_fn, fps_eval)
         sp_st.update({"assay": "Looming", "target": "Mouse torso", "session": folder.name, "dlc_model": "Loom_5kp", "method": "Spec2Track", "threshold": None})
         per_session.append(sp_st)
 
@@ -547,7 +601,7 @@ def audit_looming(
             m = np.isfinite(px_x) & np.isfinite(px_y) & (lk >= thr)
             dxt = np.where(m, wxy[:, 0], np.nan)
             dyt = np.where(m, wxy[:, 1], np.nan)
-            st_t = compute_trajectory_violations(dxt, dyt, d_fn, 29.97)
+            st_t = compute_trajectory_violations(dxt, dyt, d_fn, fps_eval)
             st_t.update({
                 "assay": "Looming",
                 "target": "Mouse torso",
@@ -566,7 +620,7 @@ def audit_looming(
             agg = _agg_counts(sweep_map[thr])
             agg.update({"assay": "Looming", "threshold": thr})
             sweep_rows.append(agg)
-    return per_session, sweep_rows
+    return per_session, sweep_rows, proof_looming
 
 
 def audit_predation(
@@ -724,19 +778,35 @@ def make_overview_figure(
     summary_df: pd.DataFrame,
     sweep_df: pd.DataFrame,
     hbox_extras: Dict[str, Any],
+    proof_looming: Optional[Dict[str, Any]],
     proof_pred: Optional[Dict[str, Any]],
     out_png: Path,
 ) -> None:
-    fig = plt.figure(figsize=(17.2, 9.8), dpi=180)
-    gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.34, wspace=0.28)
+    fig = plt.figure(figsize=(17.2, 10.6), dpi=180)
+    gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.33, wspace=0.28)
 
     assays = ["H-Box", "Open Field", "Looming", "Predation (Predator)", "Predation (Cricket)"]
-    short_assays = ["H-Box\n(1.40M)", "Open Field\n(1.19M)", "Looming\n(6.7k)", "Predation\nPred. (4.1k)", "Predation\nCricket (4.1k)"]
-    ax_idx = np.arange(len(assays))
 
     def _get_val(assay_name: str, method_name: str, col: str) -> float:
         sub = summary_df[(summary_df["assay"] == assay_name) & (summary_df["method"] == method_name)]
         return float(sub[col].iloc[0]) if len(sub) else 0.0
+
+    def _fmt_cnt(n: float) -> str:
+        if n >= 1_000_000:
+            return f"{n / 1_000_000.0:.2f}M"
+        if n >= 1_000:
+            return f"{n / 1_000.0:.1f}k"
+        return f"{int(round(n))}"
+
+    short_labels = {
+        "H-Box": "H-Box",
+        "Open Field": "Open Field",
+        "Looming": "Looming",
+        "Predation (Predator)": "Predation\nPred.",
+        "Predation (Cricket)": "Predation\nCricket",
+    }
+    short_assays = [f"{short_labels[a]}\n({_fmt_cnt(_get_val(a, 'Spec2Track', 'n_total'))})" for a in assays]
+    ax_idx = np.arange(len(assays))
 
     # A. Out-of-arena localization (> 1.5 cm outside)
     ax00 = fig.add_subplot(gs[0, 0])
@@ -749,11 +819,16 @@ def make_overview_figure(
     ax00.bar(ax_idx + w, dr_out, width=w, color="#ea580c", label="DLC Raw (all)")
     for i, (sv, fv, rv) in enumerate(zip(s_out, df_out, dr_out)):
         ax00.text(i - w, sv + 0.14, "0" if sv == 0 else f"{sv:.1f}%", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#065f46")
+        close_pair = fv > 1.0 and rv > 1.0 and abs(fv - rv) < 0.9
         if fv > 0.0:
-            ax00.text(i + (0.04 if fv < 0.2 else 0.0), fv + 0.18, f"{fv:.2f}%", ha="center", va="bottom", fontsize=6.7, color="#1e40af")
+            if close_pair:
+                ax00.text(i - 0.03, fv + 0.45, f"{fv:.1f}%", ha="center", va="bottom", fontsize=6.8, color="#1e40af")
+            else:
+                ax00.text(i + (0.04 if fv < 0.2 else 0.0), fv + 0.18, f"{fv:.2f}%" if fv < 1.0 else f"{fv:.1f}%", ha="center", va="bottom", fontsize=6.7, color="#1e40af")
         if rv > 0.0:
-            ax00.text(i + w, rv + 0.14, f"{rv:.1f}%", ha="center", va="bottom", fontsize=6.8, color="#9a3412")
-    ax00.set_ylim(0, max(7.5, max(dr_out + df_out) * 1.25))
+            x_r = i + w + (0.08 if close_pair else 0.0)
+            ax00.text(x_r, rv + 0.12, f"{rv:.1f}%", ha="center", va="bottom", fontsize=6.8, color="#9a3412")
+    ax00.set_ylim(0, max(8.2, max(dr_out + df_out) * 1.25))
     ax00.set_xticks(ax_idx)
     ax00.set_xticklabels(short_assays, fontsize=8.0)
     ax00.set_ylabel("Valid Frames > 1.5 cm Outside Arena (%)")
@@ -774,9 +849,9 @@ def make_overview_figure(
         n_dr = int(_get_val(a, "DLC_raw", "jumps_gt_10cm_n"))
         ax01.text(i - w, sv + 0.15, "0" if sv == 0 else f"{sv:.1f}", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#065f46")
         if n_df > 0:
-            ax01.text(i, max(1.0, fv) * 1.15, f"{n_df:,}", ha="center", va="bottom", fontsize=6.5, color="#1e40af")
+            ax01.text(i - (0.04 if a == "Looming" else 0.0), max(1.0, fv) * (1.28 if a == "Looming" else 1.15), f"{n_df:,}", ha="center", va="bottom", fontsize=6.5, color="#1e40af")
         if n_dr > 0:
-            ax01.text(i + w, max(1.0, rv) * 1.15, f"{n_dr:,}", ha="center", va="bottom", fontsize=6.5, color="#9a3412")
+            ax01.text(i + w + (0.04 if a == "Looming" else 0.0), max(1.0, rv) * 1.15, f"{n_dr:,}", ha="center", va="bottom", fontsize=6.5, color="#9a3412")
     ax01.set_ylim(0, max(500.0, max(dr_tp + df_tp) * 3.5))
     ax01.set_xticks(ax_idx)
     ax01.set_xticklabels(short_assays, fontsize=8.0)
@@ -819,16 +894,22 @@ def make_overview_figure(
         sub = sweep_df[sweep_df["assay"] == a_lbl].sort_values("threshold")
         if len(sub):
             ax10.plot(sub["missing_pct"], sub["viol_frames_pct"], fmt, color=col, ms=5.0, lw=1.6, label=a_lbl)
-            # Annotate L=0.0 and L=0.6
             r0 = sub.iloc[0]
-            ax10.annotate("L=0", (r0["missing_pct"], r0["viol_frames_pct"]), xytext=(4, 2), textcoords="offset points", fontsize=6.5, color=col)
+            if a_lbl == "Looming":
+                ax10.annotate("L=0", (r0["missing_pct"], r0["viol_frames_pct"]), xytext=(2, -13), textcoords="offset points", fontsize=6.5, color=col)
+            else:
+                ax10.annotate("L=0", (r0["missing_pct"], r0["viol_frames_pct"]), xytext=(4, 2), textcoords="offset points", fontsize=6.5, color=col)
             r06 = sub[np.isclose(sub["threshold"], 0.6)]
             if len(r06):
                 r06 = r06.iloc[0]
-                ax10.annotate("0.6", (r06["missing_pct"], r06["viol_frames_pct"]), xytext=(3, 3), textcoords="offset points", fontsize=6.8, fontweight="bold", color=col)
+                off_06 = (6, -9) if a_lbl == "Looming" else (3, 3)
+                ax10.annotate("0.6", (r06["missing_pct"], r06["viol_frames_pct"]), xytext=off_06, textcoords="offset points", fontsize=6.8, fontweight="bold", color=col)
+            if a_lbl == "Looming":
+                r95 = sub.iloc[-1]
+                ax10.annotate("0.95", (r95["missing_pct"], r95["viol_frames_pct"]), xytext=(4, 2), textcoords="offset points", fontsize=6.5, fontweight="bold", color=col)
     ax10.scatter([0.0], [0.0], marker="*", s=240, color="#10b981", edgecolor="#064e3b", linewidth=1.0, zorder=10, label="Spec2Track (all 4 assays: 0%, 0%)")
     ax10.set_xlim(-3, 95)
-    ax10.set_ylim(-0.3, max(8.5, float(sweep_df["viol_frames_pct"].max()) * 1.15))
+    ax10.set_ylim(-0.3, max(9.8, float(sweep_df["viol_frames_pct"].max()) * 1.18))
     ax10.set_xlabel("Missing / Dropped Frames (%)")
     ax10.set_ylabel("Physical Violations (% valid frames)")
     ax10.set_title("D. DLC Dropout vs. Violation Trade-Off (L = 0.0 -> 0.95)")
@@ -847,52 +928,66 @@ def make_overview_figure(
     tot_ph = int(pre_df["dlc_L06_phantom_n"].sum())
     rf_raw = int(_get_val("H-Box", "DLC_raw", "direct_rf_teleports_n"))
     ax11.text(
-        0.03, 0.96,
-        f"Pooled pre-intro phantoms (L>=0.6):\n  {tot_ph:,} / {tot_pre:,} ({100.0*tot_ph/max(1,tot_pre):.1f}%) vs. 0 Spec2Track\n"
-        f"Direct Refuge<->Feeder 1f teleports:\n  {rf_raw:,} (DLC raw) vs. 0 (Spec2Track)",
-        transform=ax11.transAxes, va="top", fontsize=7.3,
-        bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor="#cbd5e1", alpha=0.94),
+        0.02, 0.97,
+        f"Pre-intro phantoms (L>=0.6):\n  {tot_ph:,}/{tot_pre:,} ({100.0*tot_ph/max(1,tot_pre):.1f}%) vs. 0\n"
+        f"Refuge<->Feeder teleports:\n  {rf_raw:,} (raw) vs. 0 (Spec2Track)",
+        transform=ax11.transAxes, va="top", fontsize=6.9,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#cbd5e1", alpha=0.94),
     )
-    ax11.set_ylim(0, 128)
+    ax11.set_ylim(0, 138)
     ax11.set_xticks(hx)
     ax11.set_xticklabels(pre_df["session"], fontsize=8.0)
     ax11.set_ylabel("Pre-Intro Frames w/ Phantom Mouse (%)")
     ax11.set_title("E. Context-Blind H-Box Phantoms & Wall Teleports")
-    ax11.legend(frameon=False, fontsize=7.5, loc="upper right")
+    ax11.legend(frameon=False, fontsize=7.2, loc="upper right")
 
-    # F. Representative raw-frame visual proofs (H-Box + Predation)
-    sub_gs = gridspec.GridSpecFromSubplotSpec(2, 1, subplot_spec=gs[1, 2], hspace=0.18)
+    # F. Representative raw-frame visual proofs (H-Box + Looming + Predation)
+    sub_gs = gridspec.GridSpecFromSubplotSpec(3, 1, subplot_spec=gs[1, 2], hspace=0.32, height_ratios=[0.95, 1.15, 1.15])
     ax12a = fig.add_subplot(sub_gs[0, 0])
     ax12b = fig.add_subplot(sub_gs[1, 0])
+    ax12c = fig.add_subplot(sub_gs[2, 0])
 
     if hbox_extras.get("proof_hbox") is not None:
         ph = hbox_extras["proof_hbox"]
         ax12a.imshow(ph["image_rgb"])
-        ax12a.scatter([ph["spec_px"][0]], [ph["spec_px"][1]], s=95, facecolors="none", edgecolors="#22c55e", linewidth=2.2, label="Spec2Track")
-        ax12a.scatter([ph["dlc_px"][0]], [ph["dlc_px"][1]], s=95, marker="X", color="#ef4444", edgecolor="white", linewidth=0.8, label=f"DLC L={ph['dlc_like']:.2f}")
+        ax12a.scatter([ph["spec_px"][0]], [ph["spec_px"][1]], s=80, facecolors="none", edgecolors="#22c55e", linewidth=2.0, clip_on=False, label="Spec2Track")
+        ax12a.scatter([ph["dlc_px"][0]], [ph["dlc_px"][1]], s=80, marker="X", color="#ef4444", edgecolor="white", linewidth=0.7, clip_on=False, label=f"DLC L={ph['dlc_like']:.2f}")
         ax12a.set_title(
             f"F1. {ph['session']} f={ph['frame']}: DLC L={ph['dlc_like']:.2f} {ph['dlc_d_out_cm']:.1f} cm outside wall",
-            fontsize=8.3,
+            fontsize=7.9,
         )
-        ax12a.legend(frameon=True, facecolor="black", labelcolor="white", fontsize=6.8, loc="upper left", framealpha=0.7)
+        ax12a.legend(frameon=True, facecolor="black", labelcolor="white", fontsize=6.4, loc="upper left", framealpha=0.7)
     ax12a.axis("off")
+
+    if proof_looming is not None:
+        pl = proof_looming
+        ax12b.imshow(pl["image_rgb"])
+        ax12b.scatter([pl["spec_px"][0]], [pl["spec_px"][1]], s=80, facecolors="none", edgecolors="#22c55e", linewidth=2.0, clip_on=False, label="Spec2Track")
+        ax12b.scatter([pl["dlc_px"][0]], [pl["dlc_px"][1]], s=80, marker="X", color="#ef4444", edgecolor="white", linewidth=0.7, clip_on=False, label=f"DLC L={pl['dlc_like']:.2f}")
+        ax12b.set_title(
+            f"F2. {pl['session']} f={pl['frame']}: Wall reflection L={pl['dlc_like']:.2f} ({pl['dlc_d_out_cm']:.1f} cm out)",
+            fontsize=7.9,
+        )
+        ax12b.legend(frameon=True, facecolor="black", labelcolor="white", fontsize=6.4, loc="lower left", framealpha=0.7)
+    ax12b.axis("off")
 
     if proof_pred is not None:
         pp = proof_pred
         img_rgb = pp["image_rgb"]
-        ax12b.imshow(img_rgb)
-        ax12b.scatter([pp["spec_px"][0]], [pp["spec_px"][1]], s=95, facecolors="none", edgecolors="#22c55e", linewidth=2.2, label="Spec2Track cricket")
-        ax12b.scatter([pp["dlc_px"][0]], [pp["dlc_px"][1]], s=95, marker="X", color="#ef4444", edgecolor="white", linewidth=0.8, label=f"DLC L={pp['dlc_like']:.2f}")
-        # Zoom inset around bottom-left if image is large so markers read clearly
-        ax12b.set_title(
-            f"F2. {pp['session']} f={pp['frame']}: Cricket DLC L={pp['dlc_like']:.2f} err={pp['dlc_err_cm']:.1f} cm ({pp['dlc_d_out_cm']:.1f} cm out)",
-            fontsize=8.3,
+        ax12c.imshow(img_rgb)
+        ax12c.scatter([pp["spec_px"][0]], [pp["spec_px"][1]], s=80, facecolors="none", edgecolors="#22c55e", linewidth=2.0, clip_on=False, label="Spec2Track cricket")
+        ax12c.scatter([pp["dlc_px"][0]], [pp["dlc_px"][1]], s=80, marker="X", color="#ef4444", edgecolor="white", linewidth=0.7, clip_on=False, label=f"DLC L={pp['dlc_like']:.2f}")
+        ax12c.set_title(
+            f"F3. {pp['session']} f={pp['frame']}: Cricket DLC L={pp['dlc_like']:.2f} err={pp['dlc_err_cm']:.1f} cm ({pp['dlc_d_out_cm']:.1f} cm out)",
+            fontsize=7.9,
         )
-        ax12b.legend(frameon=True, facecolor="black", labelcolor="white", fontsize=6.8, loc="upper left", framealpha=0.7)
-    ax12b.axis("off")
+        ax12c.legend(frameon=True, facecolor="black", labelcolor="white", fontsize=6.4, loc="upper left", framealpha=0.7)
+    ax12c.axis("off")
 
+    n_total_unique = sum(int(_get_val(a, "Spec2Track", "n_total")) for a in ("H-Box", "Open Field", "Looming", "Predation (Predator)"))
+    n_sess_unique = sum(int(_get_val(a, "Spec2Track", "n_sessions")) for a in ("H-Box", "Open Field", "Looming", "Predation (Predator)"))
     fig.suptitle(
-        "Physical & Contextual Plausibility Across 4 Calibrated Assays (36 Sessions, ~2.60M Frames): Generalist Compilation vs. Local Pixel CNNs",
+        f"Physical & Contextual Plausibility Across 4 Calibrated Assays ({n_sess_unique} Sessions, ~{n_total_unique / 1_000_000.0:.2f}M Frames): Generalist Compilation vs. Local Pixel CNNs",
         fontsize=12.6, fontweight="bold", y=0.985,
     )
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -918,7 +1013,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     hb_sess, hb_sw, hb_ext = audit_hbox(ws, thresholds, rng)
     of_sess, of_sw = audit_openfield(ws, thresholds, args.bg_samples)
-    lm_sess, lm_sw = audit_looming(ws, thresholds)
+    lm_sess, lm_sw, proof_looming = audit_looming(ws, thresholds)
     pr_sess, pr_sw, proof_pred = audit_predation(ws, thresholds)
 
     all_sess = hb_sess + of_sess + lm_sess + pr_sess
@@ -955,9 +1050,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
     summary_df = pd.DataFrame(summary_rows)
     summary_df.to_csv(out_dir / "physical_plausibility_summary.csv", index=False)
 
+    def _proof_meta(p: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if p is None:
+            return None
+        return {k: v for k, v in p.items() if k != "image_rgb"}
+
     pre_rows = hb_ext["pre_intro_rows"]
+    n_sess_unique = sum(int(r["n_sessions"]) for r in summary_rows if r["method"] == "Spec2Track" and r["assay"] in ("H-Box", "Open Field", "Looming", "Predation (Predator)"))
     payload = {
-        "n_sessions_total": 36,
+        "n_sessions_total": n_sess_unique,
         "thresholds": thresholds,
         "summary_by_assay": summary_rows,
         "hbox_pre_intro_phantoms": {
@@ -967,13 +1068,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "spec2track_phantom_n": 0,
             "per_session": pre_rows,
         },
+        "proof_frames": {
+            "hbox": _proof_meta(hb_ext.get("proof_hbox")),
+            "looming": _proof_meta(proof_looming),
+            "predation": _proof_meta(proof_pred),
+        },
         "threshold_sweep": sweep_df.to_dict(orient="records"),
     }
     (out_dir / "physical_plausibility_summary.json").write_text(
         json.dumps(_sanitize_json(payload), indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
 
-    make_overview_figure(summary_df, sweep_df, hb_ext, proof_pred, out_dir / "physical_plausibility_overview.png")
+    make_overview_figure(summary_df, sweep_df, hb_ext, proof_looming, proof_pred, out_dir / "physical_plausibility_overview.png")
     print(f"[Plausibility] Saved all outputs to {out_dir}")
     print(summary_df[["assay", "method", "n_valid", "missing_pct", "out_gt_1p5cm_n", "out_gt_1p5cm_pct", "jumps_gt_10cm_n", "jumps_gt_20cm_n", "max_jump_cm"]].to_string(index=False))
     return 0

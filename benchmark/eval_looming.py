@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """
-Spec2Track Looming Benchmark (Three-Tier Validation with Sub-Frame Time Alignment)
-===================================================================================
+Spec2Track Looming Benchmark (Three-Tier Validation: Untrimmed Full & Trim DLC)
+===============================================================================
 
 Evaluates frozen full-video Spec2Track ``*_tracked.csv`` outputs against raw
-uncorrected DeepLabCut outputs (run on 754-frame Adobe Premiere ``Trim_*.mp4``
-clips) across all populated ``looming_*`` sessions:
+uncorrected DeepLabCut outputs across all populated ``looming_*`` sessions:
 
-1. **Exact 3D arena projection:** imports the 3D pinhole + radial-distortion
+1. **Direct 1:1 full-video mode (default when untrimmed DLC CSV is present):**
+   Uses exact native-frame correspondence (``frame 0 .. N-1``) between
+   ``<stem>_tracked.csv`` and ``<stem>DLC*.csv`` across the full recording.
+2. **Sub-frame timestamp alignment fallback (``--source trim`` or no full DLC):**
+   Aligns 754-frame Adobe Premiere ``Trim_*.mp4`` clips (``29.97 fps``) onto
+   the raw full video (``~29.78 fps``) via coarse correlation + 1 ms median-
+   distance refinement, restricted to the overlapping ``t_full in [0, T_end]``
+   window.
+3. **Exact 3D arena projection:** imports the 3D pinhole + radial-distortion
    camera calibrator from ``track_looming.py`` so DLC pixel keypoints are
    unprojected onto ``Z = 1.5 cm`` (mouse height), and Spec2Track world ``cm``
    coordinates are projected back into exact image pixels for blinded
@@ -18,22 +25,17 @@ clips) across all populated ``looming_*`` sessions:
      - ``bodypart2``, ``bodypart3`` -> right & left ears (midpoint = head anchor)
      - ``bodypart4`` -> tail base
      - Harmonized DLC heading = ``tail_base -> ear_midpoint`` vector in world ``cm``
-2. **Sub-frame timestamp alignment (``Trim_*.mp4`` vs. full raw recording):**
-   Premiere-trimmed clips are re-encoded at ``29.97 fps`` (vs. ``~29.78 fps`` raw)
-   over ``[-10.2 s, +15 s]`` around stimulus onset (and ``looming_6`` starts
-   at ``t0 ~ -2.4 s`` before frame 0 of the full video). Each video is aligned
-   via coarse trajectory cross-correlation followed by 1 ms fine median-distance
-   optimization, restricted strictly to the overlapping ``t_full in [0, T_end]``
-   window.
-3. **Harmonized kinematics & looming escape endpoints:**
+4. **Harmonized kinematics & looming escape endpoints:**
    Identical Savitzky-Golay speed smoothing, shelter radius threshold
    (``shelter_r_cm + 0.8 cm``), reaction time (first ``speed > 40 cm/s`` in
    ``[0, 6 s]`` post-onset, matching ``calcReactionTime.m``), peak escape speed,
    and shelter entry latency applied to both trackers.
-4. **Blinded Tier 2 & Tier 3 exports:**
+5. **Blinded Tier 2 & Tier 3 exports (with rater-preservation safeguards):**
    Stratified raw frames (Tier 2) and identically styled ``Method A`` vs.
    ``Method B`` disagreement pairs (Tier 3) compatible with
-   ``adjudicate_blinded.py``.
+   ``adjudicate_blinded.py``. Existing ``tier2_human_*.csv`` or
+   ``tier3_scores_*.csv`` files are preserved automatically unless
+   ``--force-overwrite-tier2`` / ``--force-overwrite-tier3`` is passed.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -588,9 +591,11 @@ def make_overview_plot(
     ax01.set_yticks(yc)
     ax01.set_yticklabels([c[0] for c in cov_rows], fontsize=9)
     ax01.set_xlim(0, 106)
-    ax01.set_xlabel("Valid Frame Coverage Across 9 Sessions (%)")
+    ax01.set_ylim(-0.95, len(cov_rows) - 0.45)
+    n_sess = int(frame_df["video_folder"].nunique())
+    ax01.set_xlabel(f"Valid Frame Coverage Across {n_sess} Sessions (%)")
     ax01.set_title("B. Coverage Comparison (Spec2Track vs. Raw DLC)")
-    ax01.legend(frameon=False, fontsize=8, loc="lower left")
+    ax01.legend(frameon=False, fontsize=8, loc="lower right", ncol=2)
 
     # C. Peak Escape Speed concordance ([0, 6] s post-stimulus)
     c_palette = {25: "#66C2A5", 60: "#FC8D62", 98: "#8DA0CB"}
@@ -681,6 +686,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     all_frame_metrics: List[Dict[str, Any]] = []
     all_endpoints: List[Dict[str, Any]] = []
     sample_traces: Dict[str, pd.DataFrame] = {}
+    vdf_by_folder: Dict[str, pd.DataFrame] = {}
 
     tier2_pool: List[Dict[str, Any]] = []
     tier3_pool: List[Dict[str, Any]] = []
@@ -703,23 +709,44 @@ def run_pipeline(args: argparse.Namespace) -> int:
         contrast_pct, escape_lbl = _parse_session_meta(stem)
 
         spec_csv = folder / f"{stem}_tracked.csv"
+        if not spec_csv.exists():
+            raise FileNotFoundError(f"Missing Spec2Track CSV in {folder}: {spec_csv}")
+
+        full_dlc_csvs = sorted(
+            p for p in (list(folder.glob(f"{stem}DLC*.csv")) + list(folder.glob(f"{stem}DeepCut*.csv")))
+            if not p.name.startswith("._") and not p.name.startswith("Trim_")
+        )
         trim_mp4s = sorted(p for p in folder.glob("Trim_*.mp4") if not p.name.startswith("._"))
-        dlc_csvs = sorted(p for p in folder.glob("*DLC*.csv") if not p.name.startswith("._"))
-        if not dlc_csvs:
-            dlc_csvs = sorted(p for p in folder.glob("*DeepCut*.csv") if not p.name.startswith("._"))
+        trim_dlc_csvs = sorted(
+            p for p in (list(folder.glob("Trim_*DLC*.csv")) + list(folder.glob("Trim_*DeepCut*.csv")))
+            if not p.name.startswith("._")
+        )
 
-        if not spec_csv.exists() or len(trim_mp4s) != 1 or len(dlc_csvs) != 1:
-            raise FileNotFoundError(
-                f"Missing required files in {folder}: spec_csv={spec_csv.exists()}, "
-                f"trim_mp4s={len(trim_mp4s)}, dlc_csvs={len(dlc_csvs)}"
-            )
-        trim_video = trim_mp4s[0]
-        dlc_csv = dlc_csvs[0]
-
-        # Read trimmed video FPS
-        cap_t = cv2.VideoCapture(str(trim_video))
-        fps_trim = float(cap_t.get(cv2.CAP_PROP_FPS)) or 29.97002997
-        cap_t.release()
+        if args.source == "full":
+            if len(full_dlc_csvs) != 1:
+                raise FileNotFoundError(f"Expected 1 untrimmed DLC CSV matching {stem}DLC*.csv in {folder}, got {full_dlc_csvs}")
+            dlc_mode = "full_1to1"
+            dlc_csv = full_dlc_csvs[0]
+            trim_video: Optional[Path] = None
+        elif args.source == "trim":
+            if len(trim_mp4s) != 1 or len(trim_dlc_csvs) != 1:
+                raise FileNotFoundError(f"Expected 1 Trim_*.mp4 and 1 Trim_*DLC*.csv in {folder}")
+            dlc_mode = "trim_time_aligned"
+            dlc_csv = trim_dlc_csvs[0]
+            trim_video = trim_mp4s[0]
+        else:
+            if len(full_dlc_csvs) == 1:
+                dlc_mode = "full_1to1"
+                dlc_csv = full_dlc_csvs[0]
+                trim_video = None
+            elif len(full_dlc_csvs) > 1:
+                raise FileNotFoundError(f"Ambiguous untrimmed DLC CSVs in {folder}: {full_dlc_csvs}")
+            elif len(trim_mp4s) == 1 and len(trim_dlc_csvs) == 1:
+                dlc_mode = "trim_time_aligned"
+                dlc_csv = trim_dlc_csvs[0]
+                trim_video = trim_mp4s[0]
+            else:
+                raise FileNotFoundError(f"No matching untrimmed or Trim DLC CSV found in {folder}")
 
         # Calibrate using the exact Spec2Track looming 3D pinhole + distortion solver
         bg_p95, w, h, fps_full, n_frames_full, mirror_bbox, mirror_roi = tl.extract_background_and_mirror(raw_video)
@@ -729,7 +756,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
         spec_df = pd.read_csv(spec_csv)
         _, dlc_frames, parts = load_pose_csv(dlc_csv)
         n_dlc = len(dlc_frames)
-        t_dl_all = np.asarray(dlc_frames, dtype=float) / fps_trim
 
         # Extract DLC pixel keypoints masked by min_likelihood
         def get_px(bp: str) -> Tuple[np.ndarray, np.ndarray]:
@@ -774,7 +800,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
         y_sp = pd.to_numeric(spec_df["y_cm"], errors="coerce").to_numpy(float)
         hd_sp = pd.to_numeric(spec_df["heading_deg"], errors="coerce").to_numpy(float)
         stim_sp = spec_df["stimulus"].astype(str).to_numpy()
-        in_sh_sp = spec_df["in_shelter"].astype(bool).to_numpy()
         state_sp = spec_df["tracking_state"].astype(str).to_numpy()
 
         stim_on_idx = np.where(stim_sp == "ON")[0]
@@ -782,39 +807,70 @@ def run_pipeline(args: argparse.Namespace) -> int:
             raise RuntimeError(f"No stimulus ON frames detected in {spec_csv}")
         stim_t0_full = float(t_sp[stim_on_idx[0]])
 
-        # Sub-frame time alignment of trimmed DLC clip onto full recording
-        valid_dl_all = np.isfinite(dlc_torso_x_all) & np.isfinite(dlc_torso_y_all)
-        t0_align, align_r, align_med_cm = align_trim_to_full(
-            t_sp, x_sp, y_sp, t_dl_all, dlc_torso_x_all, dlc_torso_y_all, valid_dl_all
-        )
+        if dlc_mode == "full_1to1":
+            dlc_row_by_frame = {int(f): idx for idx, f in enumerate(dlc_frames)}
+            ov_idx = np.array([dlc_row_by_frame.get(int(f), -1) for f in frames_sp], dtype=int)
+            if np.any(ov_idx < 0):
+                raise RuntimeError(f"Frame index mismatch between {spec_csv.name} and {dlc_csv.name} in {folder.name}")
+            n_ov = len(frames_sp)
+            fps_eval = float(fps_full)
+            t0_align = 0.0
+            full_frames = frames_sp
+            trim_frames = frames_sp
+            t_full = t_sp
+            t_rel_stim = t_full - stim_t0_full
+            dt_match_ms = np.zeros(n_ov, dtype=float)
+            spec_x = x_sp
+            spec_y = y_sp
+            spec_hd = hd_sp
+            spec_x_raw = x_sp
+            spec_y_raw = y_sp
+            spec_hd_raw = hd_sp
+            spec_stim = stim_sp
+            spec_state = state_sp
+            v_pair = np.isfinite(spec_x) & np.isfinite(spec_y) & np.isfinite(dlc_torso_x_all[ov_idx]) & np.isfinite(dlc_torso_y_all[ov_idx])
+            align_r = float(np.nanmean([
+                safe_pearson(spec_x[v_pair], dlc_torso_x_all[ov_idx][v_pair]),
+                safe_pearson(spec_y[v_pair], dlc_torso_y_all[ov_idx][v_pair]),
+            ]))
+            trim_stem_lbl = ""
+        else:
+            assert trim_video is not None
+            cap_t = cv2.VideoCapture(str(trim_video))
+            fps_trim = float(cap_t.get(cv2.CAP_PROP_FPS)) or 29.97002997
+            cap_t.release()
+            fps_eval = fps_trim
+            t_dl_all = np.asarray(dlc_frames, dtype=float) / fps_trim
 
-        t_full_all = t0_align + t_dl_all
-        ov_idx = np.where((t_full_all >= 0.0) & (t_full_all <= float(t_sp[-1])))[0]
-        n_ov = len(ov_idx)
-        if n_ov < 150:
-            raise RuntimeError(f"Too few overlapping frames ({n_ov}) in {folder.name}")
+            valid_dl_all = np.isfinite(dlc_torso_x_all) & np.isfinite(dlc_torso_y_all)
+            t0_align, align_r, _ = align_trim_to_full(
+                t_sp, x_sp, y_sp, t_dl_all, dlc_torso_x_all, dlc_torso_y_all, valid_dl_all
+            )
 
-        trim_frames = np.asarray(dlc_frames, dtype=int)[ov_idx]
-        t_full = t_full_all[ov_idx]
-        t_rel_stim = t_full - stim_t0_full
+            t_full_all = t0_align + t_dl_all
+            ov_idx = np.where((t_full_all >= 0.0) & (t_full_all <= float(t_sp[-1])))[0]
+            n_ov = len(ov_idx)
+            if n_ov < 150:
+                raise RuntimeError(f"Too few overlapping frames ({n_ov}) in {folder.name}")
 
-        # Nearest raw frame pairing & sub-frame delta
-        full_near_idx = np.array([int(np.argmin(np.abs(t_sp - tf))) for tf in t_full], dtype=int)
-        full_frames = frames_sp[full_near_idx]
-        dt_match_ms = 1000.0 * (t_sp[full_near_idx] - t_full)
+            trim_frames = np.asarray(dlc_frames, dtype=int)[ov_idx]
+            t_full = t_full_all[ov_idx]
+            t_rel_stim = t_full - stim_t0_full
 
-        # Interpolated Spec2Track series at exact t_full timestamps (for Tier 1 concordance)
-        spec_x = np.interp(t_full, t_sp, x_sp)
-        spec_y = np.interp(t_full, t_sp, y_sp)
-        spec_hd = _interp_circular_deg(t_full, t_sp, hd_sp)
-        spec_stim = stim_sp[full_near_idx]
-        spec_state = state_sp[full_near_idx]
-        spec_in_sh_csv = in_sh_sp[full_near_idx]
+            full_near_idx = np.array([int(np.argmin(np.abs(t_sp - tf))) for tf in t_full], dtype=int)
+            full_frames = frames_sp[full_near_idx]
+            dt_match_ms = 1000.0 * (t_sp[full_near_idx] - t_full)
 
-        # Exact un-interpolated Spec2Track coordinates at raw frame full_frames (for Tier 2/3 overlays)
-        spec_x_raw = x_sp[full_near_idx]
-        spec_y_raw = y_sp[full_near_idx]
-        spec_hd_raw = hd_sp[full_near_idx]
+            spec_x = np.interp(t_full, t_sp, x_sp)
+            spec_y = np.interp(t_full, t_sp, y_sp)
+            spec_hd = _interp_circular_deg(t_full, t_sp, hd_sp)
+            spec_stim = stim_sp[full_near_idx]
+            spec_state = state_sp[full_near_idx]
+
+            spec_x_raw = x_sp[full_near_idx]
+            spec_y_raw = y_sp[full_near_idx]
+            spec_hd_raw = hd_sp[full_near_idx]
+            trim_stem_lbl = trim_video.stem
 
         # Overlapping DLC arrays
         dlc_torso_x = dlc_torso_x_all[ov_idx]
@@ -873,10 +929,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
         # Harmonized kinematics & downstream looming endpoints
         shelter_xy = (float(cal.shelter_x_cm), float(cal.shelter_y_cm))
         spec_ep_df, spec_ep = compute_looming_endpoints(
-            spec_x, spec_y, spec_hd, t_rel_stim, shelter_xy, float(cal.shelter_r_cm), fps_trim, args.speed_threshold
+            spec_x, spec_y, spec_hd, t_rel_stim, shelter_xy, float(cal.shelter_r_cm), fps_eval, args.speed_threshold
         )
         dlc_ep_df, dlc_ep = compute_looming_endpoints(
-            dlc_torso_x, dlc_torso_y, dlc_heading, t_rel_stim, shelter_xy, float(cal.shelter_r_cm), fps_trim, args.speed_threshold
+            dlc_torso_x, dlc_torso_y, dlc_heading, t_rel_stim, shelter_xy, float(cal.shelter_r_cm), fps_eval, args.speed_threshold
         )
 
         spec_in_sh = spec_ep_df["in_shelter"].to_numpy(bool)
@@ -901,17 +957,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
         ep_row: Dict[str, Any] = {
             "video_folder": folder.name,
             "raw_stem": stem,
-            "trim_stem": trim_video.stem,
+            "dlc_mode": dlc_mode,
+            "dlc_csv": dlc_csv.name,
+            "trim_stem": trim_stem_lbl,
             "contrast_pct": contrast_pct,
             "escape_label": escape_lbl,
             "n_full_frames": int(len(spec_df)),
-            "n_trim_frames": int(n_dlc),
+            "n_dlc_frames": int(n_dlc),
             "n_overlap_frames": int(n_ov),
             "fps_full": round(float(fps_full), 3),
-            "fps_trim": round(float(fps_trim), 3),
+            "fps_eval": round(float(fps_eval), 3),
             "align_t0_s": round(float(t0_align), 4),
             "stim_t0_full_s": round(float(stim_t0_full), 4),
-            "stim_in_trim_s": round(float(stim_t0_full - t0_align), 4),
+            "stim_in_eval_s": round(float(stim_t0_full - t0_align), 4),
             "align_pearson_r": round(float(align_r), 5),
             "cal_rmse_px": round(float(cal.rmse_px), 3),
             "px_per_cm": round(float(px_per_cm), 3),
@@ -977,6 +1035,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "err_heading_deg": e_hdg,
         })
         vdf.to_csv(per_vid_dir / f"{folder.name}_tier1_frames.csv", index=False)
+        vdf_by_folder[folder.name] = vdf.set_index("frame", drop=False)
 
         if spec_ep["escaped_40cms"] and "responder" not in sample_traces:
             sample_traces["responder"] = vdf
@@ -1055,7 +1114,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 tier3_pool.append(rec)
 
         print(
-            f"[{folder.name:10s}] ov={n_ov:3d}/{n_dlc:3d} t0={t0_align:+7.3f}s r={align_r:.4f} | "
+            f"[{folder.name:10s}] {dlc_mode:17s} ov={n_ov:4d}/{n_dlc:4d} t0={t0_align:+7.3f}s r={align_r:.4f} | "
             f"cal={cal.rmse_px:.2f}px | torso_med={r_torso['median_abs_err']:.2f}cm "
             f"(open={r_open['median_abs_err']:.2f}, sh={r_sh['median_abs_err']:.2f}) | "
             f"hdg_med={r_hdg['median_abs_err']:.1f}deg | "
@@ -1065,6 +1124,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
     if not all_frame_metrics:
         print("[ERROR] No looming sessions were processed.", file=sys.stderr)
         return 1
+
+    # Remove stale per-video CSVs from previous folder numbering (e.g. obsolete looming_10)
+    processed_folders = set(vdf_by_folder.keys())
+    for old_pv in per_vid_dir.glob("*_tier1_frames.csv"):
+        fname_folder = old_pv.name[: -len("_tier1_frames.csv")]
+        if fname_folder not in processed_folders:
+            old_pv.unlink()
+            print(f"[CLEAN] Removed stale per-video CSV: {old_pv.name}")
 
     # Ensure both example trace slots are filled if all sessions escaped or none escaped
     if "responder" not in sample_traces and len(folders) > 0:
@@ -1083,6 +1150,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     pooled: Dict[str, Any] = {
         "n_sessions": int(len(ep_df)),
+        "dlc_modes": {str(k): int(v) for k, v in ep_df["dlc_mode"].value_counts().items()},
         "min_likelihood": float(args.min_likelihood),
         "speed_threshold_cm_s": float(args.speed_threshold),
         "groups": {},
@@ -1125,137 +1193,221 @@ def run_pipeline(args: argparse.Namespace) -> int:
     (out_dir / "tier1_looming_summary.json").write_text(json.dumps(pooled, indent=2) + "\n", encoding="utf-8")
     make_overview_plot(frame_df, ep_df, sample_traces, out_dir / "tier1_looming_overview.png")
 
-    # Export Tier 2 blinded frames
+    # Export Tier 2 blinded frames (preserving any existing rater annotations unless forced)
     if args.tier2_per_video > 0 and tier2_pool:
         t2_dir = out_dir / "tier2_blinded"
         t2_img_dir = t2_dir / "tier2_human_frames"
-        t2_img_dir.mkdir(parents=True, exist_ok=True)
-        order_t2 = rng.permutation(len(tier2_pool))
-        m2_rows, k2_rows = [], []
+        t2_key_path = t2_dir / "tier2_key_DO_NOT_OPEN.csv"
+        existing_t2_raters = sorted(p for p in t2_dir.glob("tier2_human_*.csv") if not p.name.startswith("._")) if t2_dir.exists() else []
 
-        caps: Dict[str, cv2.VideoCapture] = {}
-        try:
-            for i, pidx in enumerate(order_t2, start=1):
-                rec = tier2_pool[int(pidx)]
-                vp = str(rec["video_path"])
-                if vp not in caps:
-                    caps[vp] = cv2.VideoCapture(vp)
-                cap = caps[vp]
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(rec["frame"]))
-                ok, img = cap.read()
-                if not ok or img is None:
-                    continue
-                item_id = f"item_{i:04d}"
-                rel_img = f"tier2_human_frames/{item_id}.png"
-                cv2.imwrite(str(t2_dir / rel_img), img)
-                m2_rows.append({"item_id": item_id, "image_file": rel_img})
-                k2_rows.append({
-                    "item_id": item_id,
-                    "video_folder": rec["video_folder"],
-                    "contrast_pct": rec["contrast_pct"],
-                    "frame": int(rec["frame"]),
-                    "trim_frame": int(rec["trim_frame"]),
-                    "time_s": round(float(rec["time_s"]), 4),
-                    "t_rel_stim_s": round(float(rec["t_rel_stim_s"]), 4),
-                    "dt_match_ms": round(float(rec["dt_match_ms"]), 3),
-                    "phase_stratum": rec["phase_stratum"],
-                    "px_per_cm": round(float(rec["px_per_cm"]), 4),
-                    "spec_mouse_torso_px_x": rec["spec_mouse_torso_px_x"],
-                    "spec_mouse_torso_px_y": rec["spec_mouse_torso_px_y"],
-                    "dlc_mouse_torso_px_x": rec["dlc_mouse_torso_px_x"],
-                    "dlc_mouse_torso_px_y": rec["dlc_mouse_torso_px_y"],
-                    "spec_mouse_head_px_x": rec["spec_mouse_head_px_x"],
-                    "spec_mouse_head_px_y": rec["spec_mouse_head_px_y"],
-                    "dlc_mouse_head_px_x": rec["dlc_mouse_head_px_x"],
-                    "dlc_mouse_head_px_y": rec["dlc_mouse_head_px_y"],
-                    "spec_heading_deg": rec["spec_heading_deg"],
-                    "dlc_heading_deg": rec["dlc_heading_deg"],
-                    "image_file": rel_img,
+        if existing_t2_raters and not args.force_overwrite_tier2:
+            if not t2_key_path.exists():
+                raise FileNotFoundError(f"Found {existing_t2_raters} but missing {t2_key_path}")
+            backup_path = t2_dir / "tier2_key_DO_NOT_OPEN.pre_refresh_backup.csv"
+            if not backup_path.exists():
+                shutil.copy2(t2_key_path, backup_path)
+
+            old_key = pd.read_csv(t2_key_path)
+            remapped_count = 0
+            refreshed_rows: List[Dict[str, Any]] = []
+            for _, row in old_key.iterrows():
+                fnum = int(row["frame"])
+                orig_folder = str(row["video_folder"])
+                old_sx = float(row["spec_mouse_torso_px_x"])
+                old_sy = float(row["spec_mouse_torso_px_y"])
+
+                matched_folder: Optional[str] = None
+                matched_row: Optional[pd.Series] = None
+
+                # Prefer same folder name first, checking Spec2Track pixel match < 2.0 px
+                if orig_folder in vdf_by_folder and fnum in vdf_by_folder[orig_folder].index:
+                    cand = vdf_by_folder[orig_folder].loc[fnum]
+                    delta = math.hypot(old_sx - float(cand["spec_mouse_torso_px_x"]), old_sy - float(cand["spec_mouse_torso_px_y"]))
+                    if delta < 2.0:
+                        matched_folder = orig_folder
+                        matched_row = cand
+
+                if matched_row is None:
+                    matches: List[Tuple[str, pd.Series, float]] = []
+                    for fname, vdf_idx in vdf_by_folder.items():
+                        if fnum in vdf_idx.index:
+                            cand = vdf_idx.loc[fnum]
+                            delta = math.hypot(old_sx - float(cand["spec_mouse_torso_px_x"]), old_sy - float(cand["spec_mouse_torso_px_y"]))
+                            if delta < 2.0:
+                                matches.append((fname, cand, delta))
+                    if len(matches) != 1:
+                        raise RuntimeError(
+                            f"Could not uniquely match Tier 2 {row['item_id']} ({orig_folder} frame={fnum}): "
+                            f"found {len(matches)} matches with <2.0px delta"
+                        )
+                    matched_folder, matched_row, _ = matches[0]
+                    if matched_folder != orig_folder:
+                        remapped_count += 1
+
+                rec_out = row.to_dict()
+                rec_out.update({
+                    "video_folder": matched_folder,
+                    "trim_frame": int(matched_row["trim_frame"]),
+                    "time_s": round(float(matched_row["time_s"]), 4),
+                    "t_rel_stim_s": round(float(matched_row["t_rel_stim_s"]), 4),
+                    "dt_match_ms": round(float(matched_row["dt_match_ms"]), 3),
+                    "px_per_cm": round(float(matched_row["px_per_cm"]), 4),
+                    "spec_mouse_torso_px_x": float(matched_row["spec_mouse_torso_px_x"]),
+                    "spec_mouse_torso_px_y": float(matched_row["spec_mouse_torso_px_y"]),
+                    "dlc_mouse_torso_px_x": float(matched_row["dlc_mouse_torso_px_x"]),
+                    "dlc_mouse_torso_px_y": float(matched_row["dlc_mouse_torso_px_y"]),
+                    "spec_mouse_head_px_x": float(matched_row["spec_mouse_head_px_x"]),
+                    "spec_mouse_head_px_y": float(matched_row["spec_mouse_head_px_y"]),
+                    "dlc_mouse_head_px_x": float(matched_row["dlc_mouse_head_px_x"]),
+                    "dlc_mouse_head_px_y": float(matched_row["dlc_mouse_head_px_y"]),
+                    "spec_heading_deg": float(matched_row["spec_heading_deg"]),
+                    "dlc_heading_deg": float(matched_row["dlc_heading_deg"]),
                 })
-        finally:
-            for cap in caps.values():
-                cap.release()
+                refreshed_rows.append(rec_out)
 
-        pd.DataFrame(m2_rows).to_csv(t2_dir / "tier2_blinded_manifest.csv", index=False)
-        pd.DataFrame(k2_rows).to_csv(t2_dir / "tier2_key_DO_NOT_OPEN.csv", index=False)
-        print(f"Exported {len(m2_rows)} Tier 2 blinded human frames to {t2_dir}")
+            pd.DataFrame(refreshed_rows).to_csv(t2_key_path, index=False)
+            print(
+                f"[Tier 2 PRESERVED] Found existing human annotations ({[p.name for p in existing_t2_raters]}); "
+                f"refreshed {len(refreshed_rows)} rows in {t2_key_path.name} ({remapped_count} remapped across renumbered folders)"
+            )
+        else:
+            t2_img_dir.mkdir(parents=True, exist_ok=True)
+            for old_png in t2_img_dir.glob("*.png"):
+                old_png.unlink()
+            order_t2 = rng.permutation(len(tier2_pool))
+            m2_rows, k2_rows = [], []
 
-    # Export Tier 3 blinded A/B pairs
+            caps: Dict[str, cv2.VideoCapture] = {}
+            try:
+                for i, pidx in enumerate(order_t2, start=1):
+                    rec = tier2_pool[int(pidx)]
+                    vp = str(rec["video_path"])
+                    if vp not in caps:
+                        caps[vp] = cv2.VideoCapture(vp)
+                    cap = caps[vp]
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(rec["frame"]))
+                    ok, img = cap.read()
+                    if not ok or img is None:
+                        continue
+                    item_id = f"item_{i:04d}"
+                    rel_img = f"tier2_human_frames/{item_id}.png"
+                    cv2.imwrite(str(t2_dir / rel_img), img)
+                    m2_rows.append({"item_id": item_id, "image_file": rel_img})
+                    k2_rows.append({
+                        "item_id": item_id,
+                        "video_folder": rec["video_folder"],
+                        "contrast_pct": rec["contrast_pct"],
+                        "frame": int(rec["frame"]),
+                        "trim_frame": int(rec["trim_frame"]),
+                        "time_s": round(float(rec["time_s"]), 4),
+                        "t_rel_stim_s": round(float(rec["t_rel_stim_s"]), 4),
+                        "dt_match_ms": round(float(rec["dt_match_ms"]), 3),
+                        "phase_stratum": rec["phase_stratum"],
+                        "px_per_cm": round(float(rec["px_per_cm"]), 4),
+                        "spec_mouse_torso_px_x": rec["spec_mouse_torso_px_x"],
+                        "spec_mouse_torso_px_y": rec["spec_mouse_torso_px_y"],
+                        "dlc_mouse_torso_px_x": rec["dlc_mouse_torso_px_x"],
+                        "dlc_mouse_torso_px_y": rec["dlc_mouse_torso_px_y"],
+                        "spec_mouse_head_px_x": rec["spec_mouse_head_px_x"],
+                        "spec_mouse_head_px_y": rec["spec_mouse_head_px_y"],
+                        "dlc_mouse_head_px_x": rec["dlc_mouse_head_px_x"],
+                        "dlc_mouse_head_px_y": rec["dlc_mouse_head_px_y"],
+                        "spec_heading_deg": rec["spec_heading_deg"],
+                        "dlc_heading_deg": rec["dlc_heading_deg"],
+                        "image_file": rel_img,
+                    })
+            finally:
+                for cap in caps.values():
+                    cap.release()
+
+            pd.DataFrame(m2_rows).to_csv(t2_dir / "tier2_blinded_manifest.csv", index=False)
+            pd.DataFrame(k2_rows).to_csv(t2_key_path, index=False)
+            print(f"Exported {len(m2_rows)} Tier 2 blinded human frames to {t2_dir}")
+
+    # Export Tier 3 blinded A/B pairs (preserving any existing rater scores unless forced)
     if args.tier3_per_video > 0 and tier3_pool:
         t3_dir = out_dir / "tier3_blinded"
         t3_img_dir = t3_dir / "tier3_ab_pairs"
-        t3_img_dir.mkdir(parents=True, exist_ok=True)
-        order_t3 = rng.permutation(len(tier3_pool))
-        m3_rows, k3_rows = [], []
+        existing_t3_raters = sorted(p for p in t3_dir.glob("tier3_scores_*.csv") if not p.name.startswith("._")) if t3_dir.exists() else []
 
-        caps = {}
-        try:
-            for i, pidx in enumerate(order_t3, start=1):
-                rec = tier3_pool[int(pidx)]
-                vp = str(rec["video_path"])
-                if vp not in caps:
-                    caps[vp] = cv2.VideoCapture(vp)
-                cap = caps[vp]
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(rec["frame"]))
-                ok, img = cap.read()
-                if not ok or img is None:
-                    continue
+        if existing_t3_raters and not args.force_overwrite_tier3:
+            print(f"[Tier 3 PRESERVED] Found existing scores ({[p.name for p in existing_t3_raters]}); pass --force-overwrite-tier3 to regenerate.")
+        else:
+            t3_img_dir.mkdir(parents=True, exist_ok=True)
+            for old_png in t3_img_dir.glob("*.png"):
+                old_png.unlink()
+            order_t3 = rng.permutation(len(tier3_pool))
+            m3_rows, k3_rows = [], []
 
-                if int(rng.integers(0, 2)) == 0:
-                    a_src, b_src = "spec2track", "dlc_or_sleap"
-                else:
-                    a_src, b_src = "dlc_or_sleap", "spec2track"
+            caps = {}
+            try:
+                for i, pidx in enumerate(order_t3, start=1):
+                    rec = tier3_pool[int(pidx)]
+                    vp = str(rec["video_path"])
+                    if vp not in caps:
+                        caps[vp] = cv2.VideoCapture(vp)
+                    cap = caps[vp]
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(rec["frame"]))
+                    ok, img = cap.read()
+                    if not ok or img is None:
+                        continue
 
-                def args_for(src: str) -> Tuple[Tuple[float, float], Tuple[float, float]]:
-                    pfx = "spec" if src == "spec2track" else "dlc"
-                    return (
-                        (float(rec[f"{pfx}_mouse_torso_px_x"]), float(rec[f"{pfx}_mouse_torso_px_y"])),
-                        (float(rec[f"{pfx}_arrow_tip_px_x"]), float(rec[f"{pfx}_arrow_tip_px_y"])),
-                    )
+                    if int(rng.integers(0, 2)) == 0:
+                        a_src, b_src = "spec2track", "dlc_or_sleap"
+                    else:
+                        a_src, b_src = "dlc_or_sleap", "spec2track"
 
-                pan_a = _draw_looming_overlay(img, *args_for(a_src), "Method A")
-                pan_b = _draw_looming_overlay(img, *args_for(b_src), "Method B")
-                sep = np.full((img.shape[0], 6, 3), 230, dtype=np.uint8)
-                combo = np.hstack([pan_a, sep, pan_b])
-                if combo.shape[1] > 1920:
-                    sc = 1920.0 / combo.shape[1]
-                    combo = cv2.resize(combo, (1920, int(round(combo.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+                    def args_for(src: str) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+                        pfx = "spec" if src == "spec2track" else "dlc"
+                        return (
+                            (float(rec[f"{pfx}_mouse_torso_px_x"]), float(rec[f"{pfx}_mouse_torso_px_y"])),
+                            (float(rec[f"{pfx}_arrow_tip_px_x"]), float(rec[f"{pfx}_arrow_tip_px_y"])),
+                        )
 
-                pair_id = f"pair_{i:04d}"
-                rel_img = f"tier3_ab_pairs/{pair_id}.png"
-                cv2.imwrite(str(t3_dir / rel_img), combo)
-                m3_rows.append({"pair_id": pair_id, "image_file": rel_img})
-                k3_rows.append({
-                    "pair_id": pair_id,
-                    "video_folder": rec["video_folder"],
-                    "contrast_pct": rec["contrast_pct"],
-                    "frame": int(rec["frame"]),
-                    "trim_frame": int(rec["trim_frame"]),
-                    "time_s": round(float(rec["time_s"]), 4),
-                    "t_rel_stim_s": round(float(rec["t_rel_stim_s"]), 4),
-                    "dt_match_ms": round(float(rec["dt_match_ms"]), 3),
-                    "disagreement_score": rec["disagree_score"],
-                    "disagreement_type": rec["disagreement_type"],
-                    "A_is": a_src,
-                    "B_is": b_src,
-                })
-        finally:
-            for cap in caps.values():
-                cap.release()
+                    pan_a = _draw_looming_overlay(img, *args_for(a_src), "Method A")
+                    pan_b = _draw_looming_overlay(img, *args_for(b_src), "Method B")
+                    sep = np.full((img.shape[0], 6, 3), 230, dtype=np.uint8)
+                    combo = np.hstack([pan_a, sep, pan_b])
+                    if combo.shape[1] > 1920:
+                        sc = 1920.0 / combo.shape[1]
+                        combo = cv2.resize(combo, (1920, int(round(combo.shape[0] * sc))), interpolation=cv2.INTER_AREA)
 
-        pd.DataFrame(m3_rows).to_csv(t3_dir / "tier3_blinded_manifest.csv", index=False)
-        pd.DataFrame(k3_rows).to_csv(t3_dir / "tier3_key_DO_NOT_OPEN.csv", index=False)
-        print(f"Exported {len(m3_rows)} Tier 3 blinded A/B pairs to {t3_dir}")
+                    pair_id = f"pair_{i:04d}"
+                    rel_img = f"tier3_ab_pairs/{pair_id}.png"
+                    cv2.imwrite(str(t3_dir / rel_img), combo)
+                    m3_rows.append({"pair_id": pair_id, "image_file": rel_img})
+                    k3_rows.append({
+                        "pair_id": pair_id,
+                        "video_folder": rec["video_folder"],
+                        "contrast_pct": rec["contrast_pct"],
+                        "frame": int(rec["frame"]),
+                        "trim_frame": int(rec["trim_frame"]),
+                        "time_s": round(float(rec["time_s"]), 4),
+                        "t_rel_stim_s": round(float(rec["t_rel_stim_s"]), 4),
+                        "dt_match_ms": round(float(rec["dt_match_ms"]), 3),
+                        "disagreement_score": rec["disagree_score"],
+                        "disagreement_type": rec["disagreement_type"],
+                        "A_is": a_src,
+                        "B_is": b_src,
+                    })
+            finally:
+                for cap in caps.values():
+                    cap.release()
+
+            pd.DataFrame(m3_rows).to_csv(t3_dir / "tier3_blinded_manifest.csv", index=False)
+            pd.DataFrame(k3_rows).to_csv(t3_dir / "tier3_key_DO_NOT_OPEN.csv", index=False)
+            print(f"Exported {len(m3_rows)} Tier 3 blinded A/B pairs to {t3_dir}")
 
     return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Spec2Track Three-Tier Looming Benchmark (Time-Aligned Full vs. Trim DLC)"
+        description="Spec2Track Three-Tier Looming Benchmark (Untrimmed Full & Trim DLC)"
     )
     ap.add_argument("--looming-dir", type=Path, default=Path("looming"), help="Workspace looming directory")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: <looming_dir>/benchmark_results)")
+    ap.add_argument("--source", choices=("auto", "full", "trim"), default="auto", help="DLC source selection: untrimmed full (auto/full) or Trim fallback (trim)")
     ap.add_argument("--min-likelihood", type=float, default=0.6, help="Minimum DLC likelihood cutoff (default: 0.6)")
     ap.add_argument("--speed-threshold", type=float, default=40.0, help="Escape reaction-time speed threshold in cm/s (default: 40.0)")
     ap.add_argument("--tier2-per-video", type=int, default=8, help="Stratified Tier 2 human frames per video (default: 8 -> 72 total)")
@@ -1264,6 +1416,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--disagree-cm", type=float, default=2.5, help="Torso discrepancy (cm) flagging Tier 3 disagreement (default: 2.5)")
     ap.add_argument("--disagree-deg", type=float, default=45.0, help="Open-arena heading discrepancy (deg) flagging Tier 3 disagreement (default: 45.0)")
     ap.add_argument("--max-dt-ms", type=float, default=10.0, help="Preferred max frame-time mismatch (ms) for Tier 2/3 visual frames (default: 10.0)")
+    ap.add_argument("--force-overwrite-tier2", action="store_true", help="Overwrite existing Tier 2 frames/key even if tier2_human_*.csv exists")
+    ap.add_argument("--force-overwrite-tier3", action="store_true", help="Overwrite existing Tier 3 pairs/key even if tier3_scores_*.csv exists")
     ap.add_argument("--seed", type=int, default=42, help="RNG seed for stratified sampling & blinding")
     return ap
 

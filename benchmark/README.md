@@ -117,12 +117,12 @@ python benchmark/adjudicate_blinded.py \
 
 ---
 
-## 5. Multi-Session Looming Suite (`eval_looming.py`, Time-Aligned Full vs. Trim DLC)
+## 5. Multi-Session Looming Suite (`eval_looming.py`, Untrimmed Full & Trim DLC)
 
-Evaluates frozen full-video Spec2Track `*_tracked.csv` outputs across all populated `looming_*` folders against raw DLC outputs run on 754-frame Adobe Premiere `Trim_*.mp4` clips (`29.97 fps` vs. `~29.78 fps` raw). Uses each video's 3D arena calibration (`Z = 1.5 cm` from `track_looming.py`), aligns `Trim_*.mp4` timestamps onto the full recording (`t_full = t0 + t_trim`, restricted strictly to `[0, T_end]`), maps DLC keypoints (`objectA` = torso, `bodypart4 -> 0.5*(bodypart2+bodypart3)` = heading), and applies identical escape kinematics (`reaction_time_s` at `speed > 40 cm/s` in `[0, 6] s`, `peak_escape_speed_cm_s`, `shelter_entry_latency_s`):
+Evaluates frozen full-video Spec2Track `*_tracked.csv` outputs across all populated `looming_*` folders against raw uncorrected DLC outputs. By default (`--source auto`), it uses full-length untrimmed DLC CSVs (`<stem>DLC*.csv`) for exact 1:1 frame-by-frame evaluation across all frames, and automatically falls back to `Trim_*.mp4` sub-frame timestamp alignment (`--source trim`) if only trimmed DLC files are present. Uses each video's 3D arena calibration (`Z = 1.5 cm` from `track_looming.py`), maps DLC keypoints (`objectA` = torso, `bodypart4 -> 0.5*(bodypart2+bodypart3)` = heading), applies identical escape kinematics (`reaction_time_s` at `speed > 40 cm/s` in `[0, 6] s`, `peak_escape_speed_cm_s`, `shelter_entry_latency_s`), and preserves any existing `tier2_human_*.csv` annotations while refreshing `tier2_key_DO_NOT_OPEN.csv` in place:
 
 ```bash
-# 1. Run Tier 1 concordance + export 72 Tier 2 frames & 45 Tier 3 blinded A/B pairs
+# 1. Run Tier 1 concordance + refresh Tier 2 key (if already scored) + export Tier 3 A/B pairs
 python Spec2Track/benchmark/eval_looming.py --looming-dir looming
 
 # 2. Blinded Tier 2 landmark clicking (mouse torso and head)
