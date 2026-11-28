@@ -143,6 +143,151 @@ def summarize_tier3(
     return summary
 
 
+def _cohen_kappa_binary(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Cohen's kappa for two boolean arrays."""
+    n = len(y_true)
+    if n == 0:
+        return float("nan")
+    yt = np.asarray(y_true, dtype=bool)
+    yp = np.asarray(y_pred, dtype=bool)
+    acc = float(np.mean(yt == yp))
+    p_t = float(np.mean(yt))
+    p_p = float(np.mean(yp))
+    pe = p_t * p_p + (1.0 - p_t) * (1.0 - p_p)
+    if (1.0 - pe) <= 1e-12:
+        return float("nan")
+    return float((acc - pe) / (1.0 - pe))
+
+
+def _extract_human_pupil_ellipses(
+    df: pd.DataFrame,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit pupil ellipse (or 4-pt Kasa circle fallback) from Tier 2 clicked rim landmarks."""
+    import cv2
+
+    landmarks = sorted(c[:-2] for c in df.columns if c.endswith("_x") and f"{c[:-2]}_y" in df.columns)
+    if not landmarks:
+        raise ValueError("No <landmark>_x / <landmark>_y columns found in Tier 2 human CSV.")
+
+    n = len(df)
+    cx = np.full(n, np.nan, dtype=float)
+    cy = np.full(n, np.nan, dtype=float)
+    diam = np.full(n, np.nan, dtype=float)
+    maj = np.full(n, np.nan, dtype=float)
+    mnr = np.full(n, np.nan, dtype=float)
+    ang = np.full(n, np.nan, dtype=float)
+    vis = np.zeros(n, dtype=bool)
+
+    has_state = "visibility_state" in df.columns
+    for i in range(n):
+        if has_state:
+            st = str(df["visibility_state"].iloc[i]).strip().lower()
+            if st != "visible":
+                continue
+        pts: List[Tuple[float, float]] = []
+        for lm in landmarks:
+            vx = pd.to_numeric(df[f"{lm}_x"].iloc[i], errors="coerce")
+            vy = pd.to_numeric(df[f"{lm}_y"].iloc[i], errors="coerce")
+            if np.isfinite(vx) and np.isfinite(vy):
+                pts.append((float(vx), float(vy)))
+        if len(pts) < 4:
+            continue
+        arr = np.asarray(pts, dtype=np.float32)
+        if len(pts) >= 5:
+            try:
+                (ex, ey), (ew, eh), eang = cv2.fitEllipse(arr)
+                if np.isfinite(ex) and np.isfinite(ey) and ew > 0 and eh > 0:
+                    emaj, emnr = float(max(ew, eh)), float(min(ew, eh))
+                    ed = math.sqrt(emaj * emnr)
+                    if 5.0 <= ed <= 500.0:
+                        cx[i], cy[i], diam[i], maj[i], mnr[i], ang[i] = float(ex), float(ey), ed, emaj, emnr, float(eang)
+                        vis[i] = True
+                        continue
+            except cv2.error:
+                pass
+        # 4-point (or degenerate 5-pt fallback) algebraic least-squares circle fit
+        xs = arr[:, 0].astype(float)
+        ys = arr[:, 1].astype(float)
+        A = np.column_stack([xs, ys, np.ones_like(xs)])
+        b = -(xs * xs + ys * ys)
+        try:
+            sol, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+            ux, uy = -0.5 * sol[0], -0.5 * sol[1]
+            r2 = ux * ux + uy * uy - sol[2]
+            if np.isfinite(r2) and r2 > 0:
+                ed = 2.0 * math.sqrt(float(r2))
+                if 5.0 <= ed <= 500.0:
+                    cx[i], cy[i], diam[i], maj[i], mnr[i], ang[i] = float(ux), float(uy), ed, ed, ed, 0.0
+                    vis[i] = True
+        except np.linalg.LinAlgError:
+            pass
+    return cx, cy, diam, maj, mnr, ang, vis
+
+
+def _score_pupil_block(
+    pred_x: np.ndarray,
+    pred_y: np.ndarray,
+    pred_d: np.ndarray,
+    h_cx: np.ndarray,
+    h_cy: np.ndarray,
+    h_d: np.ndarray,
+    h_vis: np.ndarray,
+) -> Tuple[Dict[str, Any], np.ndarray, np.ndarray]:
+    """Compute diameter, center, and blink/visibility metrics for one tracker vs. human."""
+    pred_vis = np.isfinite(pred_d)
+    both_vis = h_vis & pred_vis
+    diam_err = np.full(len(h_d), np.nan, dtype=float)
+    ctr_err = np.full(len(h_d), np.nan, dtype=float)
+
+    res: Dict[str, Any] = {}
+    if int(both_vis.sum()) >= 1:
+        diff = pred_d[both_vis] - h_d[both_vis]
+        abs_d = np.abs(diff)
+        rel = 100.0 * abs_d / np.maximum(h_d[both_vis], 1e-6)
+        diam_err[both_vis] = abs_d
+        r_val = float(stats.pearsonr(pred_d[both_vis], h_d[both_vis]).statistic) if (int(both_vis.sum()) >= 3 and np.std(pred_d[both_vis]) > 1e-9 and np.std(h_d[both_vis]) > 1e-9) else float("nan")
+        res["diam_px"] = {
+            "n_valid": int(both_vis.sum()),
+            "median_abs_err_px": round(float(np.median(abs_d)), 4),
+            "mae_px": round(float(np.mean(abs_d)), 4),
+            "rmse_px": round(float(np.sqrt(np.mean(diff ** 2))), 4),
+            "p95_abs_err_px": round(float(np.percentile(abs_d, 95)), 4),
+            "signed_bias_px": round(float(np.median(diff)), 4),
+            "median_rel_err_pct": round(float(np.median(rel)), 3),
+            "pearson_r": round(r_val, 4) if np.isfinite(r_val) else None,
+        }
+    else:
+        res["diam_px"] = {"n_valid": 0}
+
+    both_c = both_vis & np.isfinite(pred_x) & np.isfinite(pred_y) & np.isfinite(h_cx) & np.isfinite(h_cy)
+    if int(both_c.sum()) >= 1:
+        cd = np.hypot(pred_x[both_c] - h_cx[both_c], pred_y[both_c] - h_cy[both_c])
+        ctr_err[both_c] = cd
+        res["center_px"] = {
+            "n_valid": int(both_c.sum()),
+            "median_err_px": round(float(np.median(cd)), 4),
+            "mae_px": round(float(np.mean(cd)), 4),
+            "rmse_px": round(float(np.sqrt(np.mean(cd ** 2))), 4),
+            "p95_err_px": round(float(np.percentile(cd, 95)), 4),
+        }
+    else:
+        res["center_px"] = {"n_valid": 0}
+
+    n_vis_h = int(np.sum(h_vis))
+    n_blk_h = int(np.sum(~h_vis))
+    kap = _cohen_kappa_binary(h_vis, pred_vis)
+    res["visibility"] = {
+        "n_total": int(len(h_vis)),
+        "human_visible_n": n_vis_h,
+        "human_blink_n": n_blk_h,
+        "accuracy": round(float(np.mean(h_vis == pred_vis)), 4) if len(h_vis) else None,
+        "visible_recall": round(float(np.mean(pred_vis[h_vis])), 4) if n_vis_h else None,
+        "blink_recall": round(float(np.mean(~pred_vis[~h_vis])), 4) if n_blk_h else None,
+        "cohen_kappa": round(kap, 4) if np.isfinite(kap) else None,
+    }
+    return res, diam_err, ctr_err
+
+
 def _extract_human_quantity(df: pd.DataFrame, eval_mode: str) -> np.ndarray:
     """
     Derive either a 2D point (N, 2) or head-referenced eye angle series (N,)
@@ -286,6 +431,65 @@ def score_tier2(
                         lm_res["human1_vs_human2_noise_floor"] = nf
             per_lm[lm] = lm_res
         out["landmarks"] = per_lm
+
+    elif eval_mode == "pupil_ellipse":
+        h1_cx, h1_cy, h1_d, _, _, _, h1_vis = _extract_human_pupil_ellipses(m1)
+        details["human1_visible"] = h1_vis
+        details["human1_diam_px"] = np.round(h1_d, 3)
+        details["human1_x_px"] = np.round(h1_cx, 3)
+        details["human1_y_px"] = np.round(h1_cy, 3)
+
+        trackers = [
+            ("spec2track_vs_human1", "spec_pupil_x_px", "spec_pupil_y_px", "spec_pupil_diam_px"),
+            ("dlc_vs_human1", "dlc_pupil_x_px", "dlc_pupil_y_px", "dlc_pupil_diam_px"),
+        ]
+        if "dlc_raw_pupil_diam_px" in m1.columns:
+            trackers.append(("dlc_raw_vs_human1", "dlc_raw_pupil_x_px", "dlc_raw_pupil_y_px", "dlc_raw_pupil_diam_px"))
+
+        for tag, x_col, y_col, d_col in trackers:
+            if d_col not in m1.columns:
+                continue
+            px = pd.to_numeric(m1[x_col], errors="coerce").to_numpy(dtype=float) if x_col in m1.columns else np.full(len(m1), np.nan)
+            py = pd.to_numeric(m1[y_col], errors="coerce").to_numpy(dtype=float) if y_col in m1.columns else np.full(len(m1), np.nan)
+            pd_ = pd.to_numeric(m1[d_col], errors="coerce").to_numpy(dtype=float)
+            blk, d_err, c_err = _score_pupil_block(px, py, pd_, h1_cx, h1_cy, h1_d, h1_vis)
+            out[tag] = blk
+            details[f"{tag}_diam_err_px"] = np.round(d_err, 3)
+            details[f"{tag}_center_err_px"] = np.round(c_err, 3)
+
+        if "eye" in m1.columns:
+            by_eye: Dict[str, Any] = {}
+            for eye_val in sorted(m1["eye"].dropna().astype(str).unique()):
+                em = (m1["eye"].astype(str) == eye_val).to_numpy()
+                eye_d: Dict[str, Any] = {"n_items": int(em.sum())}
+                for tag, x_col, y_col, d_col in trackers[:2]:
+                    if d_col not in m1.columns:
+                        continue
+                    px = pd.to_numeric(m1[x_col], errors="coerce").to_numpy(dtype=float)[em]
+                    py = pd.to_numeric(m1[y_col], errors="coerce").to_numpy(dtype=float)[em]
+                    pd_ = pd.to_numeric(m1[d_col], errors="coerce").to_numpy(dtype=float)[em]
+                    blk_e, _, _ = _score_pupil_block(px, py, pd_, h1_cx[em], h1_cy[em], h1_d[em], h1_vis[em])
+                    eye_d[tag] = blk_e
+                by_eye[eye_val] = eye_d
+            out["by_eye"] = by_eye
+
+        if r2_csv is not None:
+            r2 = pd.read_csv(r2_csv)
+            common = pd.Index(m1["item_id"]).intersection(pd.Index(r2["item_id"]))
+            if len(common):
+                r1_sub = m1.set_index("item_id").loc[common].reset_index()
+                r2_sub = r2.set_index("item_id").loc[common].reset_index()
+                q1_cx, q1_cy, q1_d, _, _, _, q1_vis = _extract_human_pupil_ellipses(r1_sub)
+                q2_cx, q2_cy, q2_d, _, _, _, q2_vis = _extract_human_pupil_ellipses(r2_sub)
+                nf_blk, _, _ = _score_pupil_block(q2_cx, q2_cy, q2_d, q1_cx, q1_cy, q1_d, q1_vis)
+                # Replace visible_recall / blink_recall with symmetric agreement for dual-rater noise floor
+                nf_kap = _cohen_kappa_binary(q1_vis, q2_vis)
+                nf_blk["visibility"] = {
+                    "n_total": int(len(q1_vis)),
+                    "accuracy": round(float(np.mean(q1_vis == q2_vis)), 4),
+                    "cohen_kappa": round(nf_kap, 4) if np.isfinite(nf_kap) else None,
+                }
+                out["human1_vs_human2_noise_floor"] = nf_blk
 
     elif eval_mode == "angle":
         h1 = _extract_human_quantity(m1, "angle")
@@ -593,6 +797,25 @@ def launch_tier2_gui(manifest_csv: Path, landmarks: List[str], rater: str) -> No
                 cx, cy = px * sc, py * sc
                 canvas.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, outline="#00FFFF", width=2)
                 canvas.create_text(cx + 8, cy - 8, text=lm, fill="#FFD700", anchor="w", font=("Helvetica", 9, "bold"))
+        if all(lm.startswith(("rim", "pupil")) for lm in landmarks):
+            valid_pts = [(px, py) for px, py in current_pts.values() if np.isfinite(px) and np.isfinite(py)]
+            if len(valid_pts) >= 5:
+                try:
+                    import cv2
+
+                    arr = np.asarray(valid_pts, dtype=np.float32)
+                    (ex, ey), (ew, eh), eang = cv2.fitEllipse(arr)
+                    if np.isfinite(ex) and np.isfinite(ey) and ew > 0 and eh > 0:
+                        poly = cv2.ellipse2Poly(
+                            (int(round(ex * sc)), int(round(ey * sc))),
+                            (max(1, int(round(0.5 * ew * sc))), max(1, int(round(0.5 * eh * sc)))),
+                            int(round(eang)), 0, 360, 6,
+                        )
+                        flat = poly.reshape(-1).tolist()
+                        if len(flat) >= 6:
+                            canvas.create_polygon(flat, outline="#00FFFF", fill="", dash=(4, 3), width=1.5)
+                except Exception:
+                    pass
 
     def commit_and_advance() -> None:
         i = idx_var.get()
@@ -675,7 +898,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rater2", type=Path, default=None, help="Optional Tier 2 human rater 2 CSV for inter-rater noise floor")
     ap.add_argument("--key", type=Path, default=None, help="Corresponding *_key_DO_NOT_OPEN.csv")
     ap.add_argument("--tier1", type=Path, default=None, help="tier1_frame_comparison.csv (optional if key already embeds coords in multi_point mode)")
-    ap.add_argument("--eval-mode", choices=("point", "angle", "multi_point"), default="angle", help="Tier 2 scoring geometry (point, angle, or multi_point)")
+    ap.add_argument("--eval-mode", choices=("point", "angle", "multi_point", "pupil_ellipse"), default="angle", help="Tier 2 scoring geometry (point, angle, multi_point, or pupil_ellipse)")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for summaries")
     return ap
 
@@ -696,7 +919,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.key is None:
             print("[ERROR] --key is required with --score-tier2.", file=sys.stderr)
             return 1
-        if args.eval_mode != "multi_point" and args.tier1 is None:
+        if args.eval_mode not in ("multi_point", "pupil_ellipse") and args.tier1 is None:
             print("[ERROR] --tier1 is required with --score-tier2 for point/angle modes.", file=sys.stderr)
             return 1
         sm = score_tier2(args.score_tier2, args.key, args.tier1, args.eval_mode, args.rater2, args.out_dir)

@@ -284,6 +284,7 @@ Spec2Track/
 │   ├── eval_looming.py                   # Multi-session looming escape benchmark suite
 │   ├── eval_openfield.py                 # Multi-session open-field benchmark suite
 │   ├── eval_hbox.py                      # Multi-session H-Box foraging benchmark suite
+│   ├── eval_pupil.py                     # Multi-session head-fixed pupil benchmark suite
 │   └── eval_physical_plausibility.py     # Cross-assay out-of-arena & teleportation audit
 └── envs/
     ├── README.md

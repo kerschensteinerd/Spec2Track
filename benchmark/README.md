@@ -8,7 +8,7 @@ Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** o
 
 | Tier | Purpose | Tool | Outputs |
 |---|---|---|---|
-| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
+| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` / `eval_pupil.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
 | **Tier 2** | Stratified raw unannotated frames for blinded dual-rater human scoring + inter-rater noise floor | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json` |
 | **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication on large disagreements & one-sided dropouts | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json` (Wilson CIs + binomial test) |
 
@@ -179,7 +179,38 @@ python Spec2Track/benchmark/adjudicate_blinded.py \
 
 ---
 
-## 7. Cross-Assay Physical & Contextual Plausibility Audit (`eval_physical_plausibility.py`)
+## 7. Multi-Session Head-Fixed Pupil Suite (`eval_pupil.py`, Left & Right Eye)
+
+Evaluates frozen Spec2Track `*_tracked.csv` outputs across `pupil_1..6` against raw uncorrected DeepLabCut (`DLC_resnet50_Ji-Kang PLROct1shuffle1_100000`, 8 rim keypoints with duplicate top landmarks `bodypart1`/`bodypart8` deduplicated into 7 distinct angular landmarks). Summarizes cohorts separately across `all_sessions (n=6)`, `left_eye_LE (n=3)`, and `right_eye_RE (n=3)`, including relaxed 4-point Kasa circle (`dlc_circle_L0.6_k4`) and unfiltered (`dlc_raw_L0.0`) sensitivity checks plus a likelihood-threshold sweep:
+
+```bash
+# 1. Run Tier 1 concordance + export 60 Tier 2 human frames & 48 Tier 3 blinded A/B pairs
+python Spec2Track/benchmark/eval_pupil.py --pupil-dir pupil --tier2-per-video 10 --tier3-per-video 8
+
+# 2. Blinded Tier 2 pupil rim clicking (6 rim points with live preview ellipse; select occluded + Enter on blink frames)
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    pupil/benchmark_results/tier2_blinded/tier2_blinded_manifest.csv \
+    --mode tier2 --landmarks rim_1 rim_2 rim_3 rim_4 rim_5 rim_6 --rater rater1
+
+# 3. Unblind Tier 2 pupil ellipse accuracy (pass --rater2 ... for dual-rater noise floor)
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    --score-tier2 pupil/benchmark_results/tier2_blinded/tier2_human_rater1.csv \
+    --key pupil/benchmark_results/tier2_blinded/tier2_key_DO_NOT_OPEN.csv \
+    --eval-mode pupil_ellipse \
+    --out-dir pupil/benchmark_results/tier2_blinded
+
+# 4. Blinded Tier 3 A/B adjudication & unblinding
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    pupil/benchmark_results/tier3_blinded/tier3_blinded_manifest.csv --rater rater1
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    --summarize pupil/benchmark_results/tier3_blinded/tier3_scores_rater1.csv \
+    --key pupil/benchmark_results/tier3_blinded/tier3_key_DO_NOT_OPEN.csv \
+    --out-dir pupil/benchmark_results/tier3_blinded
+```
+
+---
+
+## 8. Cross-Assay Physical & Contextual Plausibility Audit (`eval_physical_plausibility.py`)
 
 Quantifies physically/contextually impossible predictions across H-Box, Open Field, Looming, and Predation (out-of-arena localization, non-stutter 1-frame teleportation, H-Box `not_present` pre-intro phantoms, and DLC's dropout-vs.-violation trade-off across likelihood thresholds `L ∈ [0.0, 0.95]`):
 
