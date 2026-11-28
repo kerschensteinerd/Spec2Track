@@ -176,3 +176,13 @@ python Spec2Track/benchmark/adjudicate_blinded.py \
     --eval-mode multi_point \
     --out-dir open_field/benchmark_results/tier2_blinded
 ```
+
+---
+
+## 7. Cross-Assay Physical & Contextual Plausibility Audit (`eval_physical_plausibility.py`)
+
+Quantifies physically/contextually impossible predictions across H-Box, Open Field, Looming, and Predation (out-of-arena localization, non-stutter 1-frame teleportation, H-Box `not_present` pre-intro phantoms, and DLC's dropout-vs.-violation trade-off across likelihood thresholds `L ∈ [0.0, 0.95]`):
+
+```bash
+python Spec2Track/benchmark/eval_physical_plausibility.py --workspace-dir .
+```
