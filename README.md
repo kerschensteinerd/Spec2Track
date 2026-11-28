@@ -63,13 +63,13 @@ All ten assay pipelines below were developed from the specifications archived in
     <tr>
       <td align="left" valign="top"><strong>1. H-Box Foraging</strong><br><a href="assays/mice/h_box/README.md">README</a> &middot; <a href="assays/mice/h_box/spec.md">spec</a> &middot; <a href="assays/mice/h_box/track_hbox.py">script</a></td>
       <td align="left" valign="top">3-zone arena (20&times;20 cm refuge, 35&times;5 cm corridor, 15&times;15 cm feeder, 35 cm walls); overhead wide-angle IR</td>
-      <td align="left" valign="top">21-point 3D pinhole + radial distortion; auto &plusmn;30 px camera-shift alignment; Viterbi wall-occlusion bridging</td>
+      <td align="left" valign="top">21-point 3D pinhole + radial distortion; auto &plusmn;30 px phase-correlation / &plusmn;45 px template-matching camera-shift alignment; Viterbi wall-occlusion bridging</td>
       <td align="left" valign="top">Metric <code>(x, y)</code> in cm, compartment ID, light state, <code>tracking_state</code></td>
     </tr>
     <tr>
       <td align="left" valign="top"><strong>2. Open-Field Spotlight</strong><br><a href="assays/mice/open_field/README.md">README</a> &middot; <a href="assays/mice/open_field/spec.md">spec</a> &middot; <a href="assays/mice/open_field/track_openfield.py">script</a></td>
       <td align="left" valign="top">50&times;50&times;50 cm arena with lower-right spotlight; overhead wide-angle IR</td>
-      <td align="left" valign="top">Glare-robust <code>soft_l1</code> Sobel floor calibration; auto spotlight circle fit; epoch-aware <code>p90</code> drift correction</td>
+      <td align="left" valign="top">Glare-robust <code>soft_l1</code> Sobel floor calibration; auto spotlight circle fit; epoch-aware <code>p90</code> drift correction with stationary-mouse hole repair &amp; 2-point affine LUT</td>
       <td align="left" valign="top">Metric <code>(x, y)</code> in cm, light state, spotlight geometry, <code>tracking_state</code></td>
     </tr>
     <tr>
@@ -278,8 +278,12 @@ Spec2Track/
 │   └── edit_tracked_video.py             # Behavior-adaptive manual CSV/MP4 trajectory & tail editor
 ├── benchmark/
 │   ├── README.md                         # Three-tier DLC/SLEAP + human validation workflow
-│   ├── eval_vs_dlc.py                    # Tier 1 concordance + Tier 2/3 blinded frame exporter
-│   └── adjudicate_blinded.py             # Blinded GUI scorer & unblinding stats CLI
+│   ├── eval_vs_dlc.py                    # Single-session Tier 1 concordance & Tier 2/3 exporter
+│   ├── adjudicate_blinded.py             # Blinded Tier 2/3 GUI scorer & unblinding stats CLI
+│   ├── eval_predation.py                 # Multi-session predation benchmark suite
+│   ├── eval_looming.py                   # Multi-session looming escape benchmark suite
+│   ├── eval_openfield.py                 # Multi-session open-field benchmark suite
+│   └── eval_hbox.py                      # Multi-session H-Box foraging benchmark suite
 └── envs/
     ├── README.md
     ├── environment-core.yml              # Full Conda spec for tracking & benchmarking

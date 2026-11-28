@@ -475,7 +475,7 @@ def _build_visible_floor_mask(
 
 
 def estimate_camera_shift(bg_dark: np.ndarray, ref_bg: np.ndarray) -> Tuple[float, float, float]:
-    """Estimate (dx, dy, response) shift from canonical ref_bg to bg_dark via edge phase correlation."""
+    """Estimate (dx, dy, response) shift from canonical ref_bg to bg_dark via edge phase correlation with template fallback."""
     def _edge_mag(img: np.ndarray) -> np.ndarray:
         blur = cv2.GaussianBlur(img.astype(np.float32), (3, 3), 0)
         gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
@@ -488,6 +488,19 @@ def estimate_camera_shift(bg_dark: np.ndarray, ref_bg: np.ndarray) -> Tuple[floa
     e_ref = _edge_mag(ref_bg) * win
     e_cur = _edge_mag(bg_dark) * win
     (dx, dy), resp = cv2.phaseCorrelate(e_ref, e_cur)
+    if resp >= 0.15 and abs(dx) <= 30.0 and abs(dy) <= 30.0:
+        return float(dx), float(dy), float(resp)
+
+    margin = 45
+    if ref_bg.shape == (FRAME_H, FRAME_W) and bg_dark.shape == (FRAME_H, FRAME_W):
+        tmpl = ref_bg[margin : FRAME_H - margin, margin : FRAME_W - margin].astype(np.float32)
+        res = cv2.matchTemplate(bg_dark.astype(np.float32), tmpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        tdx = float(max_loc[0] - margin)
+        tdy = float(max_loc[1] - margin)
+        if max_val >= 0.80 and abs(tdx) <= 45.0 and abs(tdy) <= 45.0:
+            return tdx, tdy, float(max_val)
+
     return float(dx), float(dy), float(resp)
 
 
@@ -597,7 +610,7 @@ def classify_frame_light(
     bb, bg_c, br, _ = cv2.mean(frame[by0:by1, bx0:bx1])
     outside_mean = ((tb + tg + tr) + (bb + bg_c + br)) / 6.0
 
-    light_on = (fz_mean > 135.0) and (fz_rb > 15.0)
+    light_on = ((fz_mean > 135.0) and (fz_rb > 15.0)) or ((fz_mean > 165.0) and (fz_rb > 8.0))
     return light_on, fz_mean, fz_rb, outside_mean
 
 
@@ -687,20 +700,62 @@ def _fast_quantile_u8(vals_u8: np.ndarray, q: float) -> float:
     return float(np.searchsorted(cdf, target, side="left"))
 
 
+def _group_mean_u8(img_u8: np.ndarray, boxes: List[Tuple[int, int, int, int]]) -> float:
+    """Compute area-weighted mean intensity across a list of (y0, y1, x0, x1) boxes."""
+    tot_sum = 0.0
+    tot_area = 0
+    for y0, y1, x0, x1 in boxes:
+        area = (y1 - y0) * (x1 - x0)
+        if area > 0:
+            tot_sum += float(cv2.mean(img_u8[y0:y1, x0:x1])[0]) * area
+            tot_area += area
+    return tot_sum / tot_area if tot_area > 0 else 0.0
+
+
+def _estimate_common_dark_pedestal(
+    gray_u8: np.ndarray,
+    bg_u8: np.ndarray,
+    interf_slices: Dict[str, List[Tuple[int, int, int, int]]],
+    bg_lr_means: Optional[Tuple[float, float]] = None,
+) -> float:
+    """Estimate common negative black-level pedestal shift shared by left & right dark margins."""
+    left_boxes = interf_slices.get("left", [])
+    right_boxes = interf_slices.get("right", [])
+    if not left_boxes or not right_boxes:
+        return 0.0
+    if bg_lr_means is not None:
+        bg_l_m, bg_r_m = bg_lr_means
+    else:
+        bg_l_m = _group_mean_u8(bg_u8, left_boxes)
+        bg_r_m = _group_mean_u8(bg_u8, right_boxes)
+    md_l = _group_mean_u8(gray_u8, left_boxes) - bg_l_m
+    md_r = _group_mean_u8(gray_u8, right_boxes) - bg_r_m
+    if md_l < -6.0 and md_r < -6.0:
+        return float(max(-65.0, max(md_l, md_r)))
+    return 0.0
+
+
 def _detect_interference_fast(
     gray_u8: np.ndarray,
     bg_u8: np.ndarray,
     outside_mean: float,
     interf_slices: Dict[str, List[Tuple[int, int, int, int]]],
+    common_dark: Optional[float] = None,
 ) -> bool:
     """Detect whiteout flash or gloved hand/arm entering over arena walls using small ROI slices."""
     if outside_mean > 226.0:
         return True
-    for boxes in interf_slices.values():
+    if common_dark is None:
+        common_dark = _estimate_common_dark_pedestal(gray_u8, bg_u8, interf_slices)
+    dark_shift = int(round(common_dark))
+    for name, boxes in interf_slices.items():
         changed = 0
         total = 0
         for y0, y1, x0, x1 in boxes:
-            ad = cv2.absdiff(gray_u8[y0:y1, x0:x1], bg_u8[y0:y1, x0:x1])
+            bg_patch = bg_u8[y0:y1, x0:x1]
+            if dark_shift < 0 and name in ("left", "right"):
+                bg_patch = np.clip(bg_patch.astype(np.int16) + dark_shift, 0, 255).astype(np.uint8)
+            ad = cv2.absdiff(gray_u8[y0:y1, x0:x1], bg_patch)
             changed += int(cv2.countNonZero(cv2.compare(ad, 32, cv2.CMP_GT)))
             total += (y1 - y0) * (x1 - x0)
         if total > 0 and (changed / total) > 0.22:
@@ -729,7 +784,7 @@ def extract_candidates(
         ref_img = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
         if ref_img is not None and ref_img.shape == (FRAME_H, FRAME_W):
             dx, dy, resp = estimate_camera_shift(bg_dark, ref_img)
-            if resp >= 0.15 and abs(dx) <= 30.0 and abs(dy) <= 30.0:
+            if resp >= 0.15 and abs(dx) <= 45.0 and abs(dy) <= 45.0:
                 if math.hypot(dx, dy) >= 0.75:
                     shift_x, shift_y = dx, dy
                     print(f"[{tag}] Auto-aligned camera shift: dx={dx:+.2f}px, dy={dy:+.2f}px (resp={resp:.2f})")
@@ -757,10 +812,29 @@ def extract_candidates(
     bg_dark_u8 = np.clip(np.rint(bg_dark), 0, 255).astype(np.uint8)
     bg_light_u8 = np.clip(np.rint(bg_light), 0, 255).astype(np.uint8)
 
-    # Precompute zone gain reference values on backgrounds
+    # Precompute zone gain reference values and dark/white tone anchors on backgrounds
     ty0, ty1, tx0, tx1 = cal.table_top_roi
     by0, by1, bx0, bx1 = cal.table_bot_roi
     fy0, fy1, fx0, fx1 = cal.fz_gain_roi
+
+    bg_d_lr_means = (
+        _group_mean_u8(bg_dark_u8, cal.interf_slices["left"]),
+        _group_mean_u8(bg_dark_u8, cal.interf_slices["right"]),
+    )
+    bg_l_lr_means = (
+        _group_mean_u8(bg_light_u8, cal.interf_slices["left"]),
+        _group_mean_u8(bg_light_u8, cal.interf_slices["right"]),
+    )
+    bg_d_black = 0.5 * (bg_d_lr_means[0] + bg_d_lr_means[1])
+    bg_l_black = 0.5 * (bg_l_lr_means[0] + bg_l_lr_means[1])
+    bg_d_white = 0.5 * (
+        float(cv2.mean(bg_dark_u8[ty0:ty1, tx0:tx1])[0])
+        + float(cv2.mean(bg_dark_u8[by0:by1, bx0:bx1])[0])
+    )
+    bg_l_white = 0.5 * (
+        float(cv2.mean(bg_light_u8[ty0:ty1, tx0:tx1])[0])
+        + float(cv2.mean(bg_light_u8[by0:by1, bx0:bx1])[0])
+    )
 
     bg_d_cor_ref = 0.5 * (
         _fast_quantile_u8(bg_dark_u8[ty0:ty1, tx0:tx1], 0.5)
@@ -834,7 +908,11 @@ def extract_candidates(
 
         gray_u8 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         bg_u8 = bg_light_u8 if l_on else bg_dark_u8
-        is_interf = _detect_interference_fast(gray_u8, bg_u8, out_m, cal.interf_slices)
+        lr_means = bg_l_lr_means if l_on else bg_d_lr_means
+        common_dark = _estimate_common_dark_pedestal(gray_u8, bg_u8, cal.interf_slices, lr_means)
+        is_interf = _detect_interference_fast(
+            gray_u8, bg_u8, out_m, cal.interf_slices, common_dark=common_dark
+        )
         interf_raw[fidx] = is_interf
 
         if not is_interf:
@@ -842,29 +920,37 @@ def extract_candidates(
 
             # Refresh illumination drift gains every 10 frames or on lighting switch
             if (prev_l_on != l_on) or (fidx - last_gain_frame >= 10) or (bg_scaled_i16 is None):
-                cur_cor_ref = 0.5 * (
-                    _fast_quantile_u8(gray_u8[ty0:ty1, tx0:tx1], 0.5)
-                    + _fast_quantile_u8(gray_u8[by0:by1, bx0:bx1], 0.5)
-                )
-                g_cor = float(
-                    np.clip(cur_cor_ref / max(1.0, bg_l_cor_ref if l_on else bg_d_cor_ref), 0.80, 1.20)
-                )
-
-                cur_fz_ref = _fast_quantile_u8(gray_u8[fy0:fy1, fx0:fx1], 0.5)
-                g_fz = float(
-                    np.clip(cur_fz_ref / max(1.0, bg_l_fz_ref if l_on else bg_d_fz_ref), 0.75, 1.25)
-                )
-
-                cur_ref_p85 = _fast_quantile_u8(gray_roi_u8[roi_ref], 0.85)
-                g_ref = float(
-                    np.clip(cur_ref_p85 / max(1.0, bg_l_ref_p85 if l_on else bg_d_ref_p85), 0.80, 1.20)
-                )
-
-                gain_map[roi_ref] = g_ref
-                gain_map[roi_cor] = g_cor
-                gain_map[roi_fz] = g_fz
                 bg_roi = bg_l_roi_f32 if l_on else bg_d_roi_f32
-                bg_scaled_i16 = np.rint(bg_roi * gain_map).astype(np.int16)
+                if common_dark < -8.0:
+                    bg_white = bg_l_white if l_on else bg_d_white
+                    bg_black = bg_l_black if l_on else bg_d_black
+                    cur_black = bg_black + common_dark
+                    a = float(np.clip((out_m - cur_black) / max(20.0, bg_white - bg_black), 0.70, 1.65))
+                    b = out_m - a * bg_white
+                    bg_scaled_i16 = np.clip(np.rint(bg_roi * a + b), 0, 255).astype(np.int16)
+                else:
+                    cur_cor_ref = 0.5 * (
+                        _fast_quantile_u8(gray_u8[ty0:ty1, tx0:tx1], 0.5)
+                        + _fast_quantile_u8(gray_u8[by0:by1, bx0:bx1], 0.5)
+                    )
+                    g_cor = float(
+                        np.clip(cur_cor_ref / max(1.0, bg_l_cor_ref if l_on else bg_d_cor_ref), 0.80, 1.20)
+                    )
+
+                    cur_fz_ref = _fast_quantile_u8(gray_u8[fy0:fy1, fx0:fx1], 0.5)
+                    g_fz = float(
+                        np.clip(cur_fz_ref / max(1.0, bg_l_fz_ref if l_on else bg_d_fz_ref), 0.75, 1.25)
+                    )
+
+                    cur_ref_p85 = _fast_quantile_u8(gray_roi_u8[roi_ref], 0.85)
+                    g_ref = float(
+                        np.clip(cur_ref_p85 / max(1.0, bg_l_ref_p85 if l_on else bg_d_ref_p85), 0.80, 1.20)
+                    )
+
+                    gain_map[roi_ref] = g_ref
+                    gain_map[roi_cor] = g_cor
+                    gain_map[roi_fz] = g_fz
+                    bg_scaled_i16 = np.rint(bg_roi * gain_map).astype(np.int16)
                 prev_l_on = l_on
                 last_gain_frame = fidx
 
@@ -1030,12 +1116,13 @@ def _detect_intro_frame(
         best_k = -1
         for k in range(int(cand_count[t])):
             md_ok = True if cand_maxdiff is None else (cand_maxdiff[t, k] >= 65.0)
-            if cand_xy[t, k, 0] < 20.5 and cand_area[t, k] >= 400.0 and cand_mass[t, k] >= 30000.0 and md_ok:
+            if cand_xy[t, k, 0] < 70.0 and cand_area[t, k] >= 400.0 and cand_mass[t, k] >= 30000.0 and md_ok:
                 best_k = k
                 break
         if best_k < 0:
             continue
-        if int(interf[t : t + win].sum()) > 2:
+        interf_lookahead = min(n - t, max(win, 60))
+        if int(interf[t : t + interf_lookahead].sum()) > 2:
             continue
         p0 = (float(cand_xy[t, best_k, 0]), float(cand_xy[t, best_k, 1]))
         hits = 0

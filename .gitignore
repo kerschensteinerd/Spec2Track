@@ -32,3 +32,7 @@ venv/
 .ipynb_checkpoints/
 .DS_Store
 Thumbs.db
+
+# Downstream per-assay analysis scripts and benchmark outputs
+analyze_*.py
+benchmark_results/

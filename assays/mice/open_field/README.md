@@ -19,7 +19,7 @@ Standalone chunk concatenator (`concat_openfield_chunks.py`) and distortion-corr
 - **Physical geometry:** `50 × 50 cm` floor, `50 cm` wall height throughout, origin `(0, 0) cm` at the lower-left interior floor corner (`X ∈ [0, 50]`, `Y ∈ [0, 50]`), circular visible-light spotlight in the lower-right corner.
 - **Glare-robust Sobel distortion calibration:** Detects sub-pixel parabolic gradient peaks along all four curved floor-wall boundaries using normalized `soft_l1` quadratic outlier rejection (`scipy.optimize.least_squares`) and a 2-pass `3.0 px` inlier trim/refit—preventing specular wall glare from corrupting calibration (`RMSE < 1.5 px`) while masking out glossy wall reflections.
 - **Automatic spotlight circle fitting:** Fits the session-specific spotlight center `(cx, cy)` and radius `r` in cm directly from `(bg_light_R - bg_light_B) - (bg_dark_R - bg_dark_B)`.
-- **Epoch-aware temporal background bank:** Separates `DARK` and `LIGHT` keyframes across multi-hour recordings with per-frame inner-floor `p85` LUT gain scaling to handle gradual illumination drift and step changes.
+- **Epoch-aware temporal background bank:** Separates `DARK` and `LIGHT` keyframes across multi-hour recordings, repairs stationary-mouse absorption depressions against session-wide `p95` references, skips startup auto-exposure flash frames, and applies a 2-point `p15`/`p85` affine LUT for additive exposure drift and illumination step changes.
 - **Acquisition clock & stutter handling:** Reads `FrameTimestamps.csv` (and verifies switches against `LightEventLog.csv` when present) so Viterbi step limits scale accurately across camera stutters and trail lines break cleanly across dropped-frame gaps.
 
 ---

@@ -81,6 +81,7 @@ class BgBank:
     times: np.ndarray       # shape (M,) sorted frame indices
     bgs_roi: np.ndarray     # shape (M, roi_h, roi_w) uint8
     p85s: np.ndarray        # shape (M,) float64
+    p15s: np.ndarray        # shape (M,) float64
     epoch_ids: np.ndarray   # shape (M,) int32 contiguous light-epoch id
 
 
@@ -187,6 +188,27 @@ def sample_backgrounds(
     return bg_dark_calib, bg_light_calib, rb_thresh, samp_idx, samp_is_light, samp_gray
 
 
+def _repair_local_bg_holes(
+    loc_u8: np.ndarray,
+    glob_p95_f: np.ndarray,
+    g_spike: np.ndarray,
+) -> np.ndarray:
+    """Restore compact dark depressions where an immobile mouse was absorbed into the local p90 bank."""
+    loc_f = loc_u8.astype(np.float32)
+    diff_gl = glob_p95_f - loc_f
+    # Two-step robust smooth illumination drift so compact mouse holes do not pull drift upward
+    d0 = cv2.GaussianBlur(diff_gl, (0, 0), 45)
+    drift = cv2.GaussianBlur(np.minimum(diff_gl, d0 + 1.5), (0, 0), 30)
+    hole = diff_gl - drift
+    loc_dip = cv2.GaussianBlur(loc_f, (0, 0), 21) - loc_f
+    # Case A: dark corner/wall absorbed mouse (excludes 135-160 lamp reflection lobes)
+    case_a = (hole > 3.0) & (loc_f < 92.0) & (glob_p95_f < 110.0) & (g_spike < 9.0)
+    # Case B: open-floor absorbed mouse (sharp compact dark depression in loc_f itself)
+    case_b = (hole > 10.0) & (loc_dip > 18.0) & (g_spike < 6.0)
+    rep = np.where(case_a | case_b, np.minimum(hole, np.maximum(0.0, diff_gl)), 0.0)
+    return np.clip(loc_f + rep + 0.5, 0.0, 255.0).astype(np.uint8)
+
+
 def build_local_bg_bank(
     samp_idx: np.ndarray,
     samp_is_light: np.ndarray,
@@ -205,6 +227,14 @@ def build_local_bg_bank(
     in_ys_roi = in_ys - y0
     in_xs_roi = in_xs - x0
 
+    # Session-wide p95 references per light state to repair stationary-mouse holes in local keyframes
+    dark_all = roi_gray[~clean_light] if int((~clean_light).sum()) >= 25 else roi_gray
+    light_all = roi_gray[clean_light] if int(clean_light.sum()) >= 25 else roi_gray
+    glob_dark_p95 = np.percentile(dark_all, 95, axis=0).astype(np.float32)
+    glob_light_p95 = np.percentile(light_all, 95, axis=0).astype(np.float32)
+    dark_spike = glob_dark_p95 - cv2.GaussianBlur(glob_dark_p95, (0, 0), 21)
+    light_spike = glob_light_p95 - cv2.GaussianBlur(glob_light_p95, (0, 0), 21)
+
     # Identify contiguous same-light epochs across sampled indices
     n_s = len(clean_light)
     epochs: List[Tuple[bool, int, int]] = []
@@ -214,8 +244,8 @@ def build_local_bg_bank(
             epochs.append((bool(clean_light[es]), es, i - 1))
             es = i
 
-    dark_entries: List[Tuple[int, np.ndarray, float, int]] = []
-    light_entries: List[Tuple[int, np.ndarray, float, int]] = []
+    dark_entries: List[Tuple[int, np.ndarray, float, float, int]] = []
+    light_entries: List[Tuple[int, np.ndarray, float, float, int]] = []
 
     for ep_id, (ep_light, start_s, end_s) in enumerate(epochs):
         ep_positions = np.arange(start_s, end_s + 1, dtype=np.int64)
@@ -224,6 +254,8 @@ def build_local_bg_bank(
         span = max(0, ep_end_f - ep_start_f)
         n_kf = max(2, int(round(span / 5400.0)) + 1) if span > 0 else 1
         kf_times = np.unique(np.linspace(ep_start_f, ep_end_f, n_kf, dtype=int))
+        g_ref = glob_light_p95 if ep_light else glob_dark_p95
+        g_spike = light_spike if ep_light else dark_spike
 
         ep_frames = samp_idx[ep_positions]
         for kf_t in kf_times:
@@ -233,20 +265,24 @@ def build_local_bg_bank(
                 order = np.argsort(dists)
                 win_pos = ep_positions[order[: min(25, len(ep_positions))]]
             bg_roi = np.clip(np.percentile(roi_gray[win_pos], 90, axis=0) + 0.5, 0.0, 255.0).astype(np.uint8)
-            bg_p85 = float(np.percentile(bg_roi[in_ys_roi, in_xs_roi], 85))
-            entry = (int(kf_t), bg_roi, bg_p85, ep_id)
+            bg_roi = _repair_local_bg_holes(bg_roi, g_ref, g_spike)
+            rvals = bg_roi[in_ys_roi, in_xs_roi]
+            bg_p85 = float(np.percentile(rvals, 85))
+            bg_p15 = float(np.percentile(rvals, 15))
+            entry = (int(kf_t), bg_roi, bg_p85, bg_p15, ep_id)
             if ep_light:
                 light_entries.append(entry)
             else:
                 dark_entries.append(entry)
 
-    def pack_bank(entries: List[Tuple[int, np.ndarray, float, int]]) -> BgBank:
+    def pack_bank(entries: List[Tuple[int, np.ndarray, float, float, int]]) -> BgBank:
         entries.sort(key=lambda e: e[0])
         return BgBank(
             times=np.array([e[0] for e in entries], dtype=np.int64),
             bgs_roi=np.stack([e[1] for e in entries], axis=0),
             p85s=np.array([e[2] for e in entries], dtype=np.float64),
-            epoch_ids=np.array([e[3] for e in entries], dtype=np.int32),
+            p15s=np.array([e[3] for e in entries], dtype=np.float64),
+            epoch_ids=np.array([e[4] for e in entries], dtype=np.int32),
         )
 
     if not dark_entries:
@@ -260,29 +296,30 @@ def build_local_bg_bank(
     return dark_bank, light_bank
 
 
-def interp_bank(bank: BgBank, t: int) -> Tuple[np.ndarray, float]:
+def interp_bank(bank: BgBank, t: int) -> Tuple[np.ndarray, float, float]:
     """Interpolate local reference background within the same contiguous epoch."""
     times = bank.times
     if len(times) == 1 or t <= int(times[0]):
-        return bank.bgs_roi[0], float(bank.p85s[0])
+        return bank.bgs_roi[0], float(bank.p85s[0]), float(bank.p15s[0])
     if t >= int(times[-1]):
-        return bank.bgs_roi[-1], float(bank.p85s[-1])
+        return bank.bgs_roi[-1], float(bank.p85s[-1]), float(bank.p15s[-1])
 
     k1 = int(np.searchsorted(times, t, side="right"))
     k0 = k1 - 1
     t0, t1 = int(times[k0]), int(times[k1])
     if t == t0:
-        return bank.bgs_roi[k0], float(bank.p85s[k0])
+        return bank.bgs_roi[k0], float(bank.p85s[k0]), float(bank.p15s[k0])
 
     # Never blend across different epochs or >10,000-frame intervening gaps
     if bank.epoch_ids[k0] != bank.epoch_ids[k1] or (t1 - t0) > 10000:
         k_near = k0 if (t - t0) <= (t1 - t) else k1
-        return bank.bgs_roi[k_near], float(bank.p85s[k_near])
+        return bank.bgs_roi[k_near], float(bank.p85s[k_near]), float(bank.p15s[k_near])
 
     w1 = float(t - t0) / float(t1 - t0)
     bg = cv2.addWeighted(bank.bgs_roi[k0], 1.0 - w1, bank.bgs_roi[k1], w1, 0.0)
     p85 = (1.0 - w1) * float(bank.p85s[k0]) + w1 * float(bank.p85s[k1])
-    return bg, p85
+    p15 = (1.0 - w1) * float(bank.p15s[k0]) + w1 * float(bank.p15s[k1])
+    return bg, p85, p15
 
 
 def refine_grad_peak(arr: np.ndarray, lo: int, hi: int, sign: int) -> Tuple[float, float]:
@@ -626,6 +663,7 @@ def pass1_extract_candidates(
     in_ys = in_ys_s * 4 + y0
     in_xs = in_xs_s * 4 + x0
     n_in = len(in_ys)
+    p15_rank = 0.15 * n_in
     p85_rank = 0.85 * n_in
 
     dark_bank, light_bank = build_local_bg_bank(
@@ -640,7 +678,12 @@ def pass1_extract_candidates(
 
     k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    ramp = np.arange(256, dtype=np.float32)
+    b_ramp = np.arange(256, dtype=np.float32)
+    thresh_u8_lut = np.clip(
+        0.13 * b_ramp + 0.0024 * np.maximum(0.0, b_ramp - 102.0) ** 2 + 0.5,
+        10.0,
+        44.0,
+    ).astype(np.uint8)
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -650,7 +693,12 @@ def pass1_extract_candidates(
     prev_mean = -100.0
     ref_bg_roi = dark_bank.bgs_roi[0]
     ref_p85 = float(dark_bank.p85s[0])
+    ref_p15 = float(dark_bank.p15s[0])
+    cur_p85 = ref_p85
+    cur_p15 = ref_p15
     scaled_bg_roi = ref_bg_roi
+    thresh_roi = cv2.LUT(scaled_bg_roi, thresh_u8_lut)
+    force_gain_refresh = True
 
     for t in range(n_frames):
         ret, frame = cap.read()
@@ -662,28 +710,44 @@ def pass1_extract_candidates(
         is_light = rb > rb_thresh
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        full_mean = float(cv2.mean(gray)[0])
         vals = gray[in_ys, in_xs]
         cur_mean = float(vals.mean())
 
         need_bank = (t == 0) or (t % 300 == 0) or (is_light != prev_light)
         if need_bank:
             active_bank = light_bank if is_light else dark_bank
-            ref_bg_roi, ref_p85 = interp_bank(active_bank, t)
+            ref_bg_roi, ref_p85, ref_p15 = interp_bank(active_bank, t)
+            force_gain_refresh = True
 
-        if need_bank or t % 10 == 0 or abs(cur_mean - prev_mean) > 4.0:
+        need_gain = need_bank or force_gain_refresh or (t <= 5) or (t % 10 == 0) or (abs(cur_mean - prev_mean) > 4.0)
+        if need_gain or (full_mean > 160.0) or (full_mean < 60.0):
             hist = np.bincount(vals, minlength=256)
             cdf = np.cumsum(hist)
+            cur_p15 = float(np.searchsorted(cdf, p15_rank))
             cur_p85 = float(np.searchsorted(cdf, p85_rank))
-            gain = float(np.clip(cur_p85 / max(ref_p85, 1.0), 0.65, 1.45))
-            lut = np.clip(ramp * gain + 0.5, 0.0, 255.0).astype(np.uint8)
+
+        if full_mean > 160.0 or full_mean < 60.0 or cur_p85 > 235.0 or cur_p85 < 100.0:
+            prev_light = is_light
+            prev_mean = cur_mean
+            force_gain_refresh = True
+            continue
+
+        if need_gain:
+            denom = max(ref_p85 - ref_p15, 25.0)
+            slope = float(np.clip((cur_p85 - cur_p15) / denom, 0.75, 1.25))
+            offset = float(np.clip(cur_p85 - slope * ref_p85, -45.0, 45.0))
+            lut = np.clip(b_ramp * slope + offset + 0.5, 0.0, 255.0).astype(np.uint8)
             scaled_bg_roi = cv2.LUT(ref_bg_roi, lut)
+            thresh_roi = cv2.LUT(scaled_bg_roi, thresh_u8_lut)
+            force_gain_refresh = False
 
         prev_light = is_light
         prev_mean = cur_mean
 
         cur_roi = gray[y0:y1, x0:x1]
         diff_u8 = cv2.subtract(scaled_bg_roi, cur_roi)
-        _, mask = cv2.threshold(diff_u8, 24, 255, cv2.THRESH_BINARY)
+        mask = cv2.compare(diff_u8, thresh_roi, cv2.CMP_GT)
         mask = cv2.bitwise_and(mask, valid_roi)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k3)
 
@@ -704,6 +768,8 @@ def pass1_extract_candidates(
             bmask = (labels[by : by + bh, bx : bx + bw] == lab).astype(np.uint8) * 255
             core = cv2.morphologyEx(bmask, cv2.MORPH_OPEN, k5)
             core_area = cv2.countNonZero(core)
+            if area >= 100 and core_area < 35:
+                continue
             if core_area >= 35:
                 use_m = core > 0
                 eval_area = core_area
@@ -716,7 +782,10 @@ def pass1_extract_candidates(
             wsum = float(weights.sum())
             if wsum <= 0.0:
                 continue
-            mean_diff = wsum / float(len(weights))
+            bpatch = scaled_bg_roi[by : by + bh, bx : bx + bw]
+            bg_vals = bpatch[use_m].astype(np.float64)
+            mean_bg = float(bg_vals.mean())
+            mean_rel = float((weights / np.maximum(bg_vals, 80.0)).mean())
             pys, pxs = np.where(use_m)
             cx_px = x0 + bx + float((pxs * weights).sum() / wsum)
             cy_px = y0 + by + float((pys * weights).sum() / wsum)
@@ -724,8 +793,10 @@ def pass1_extract_candidates(
             x_cm, y_cm = lookup_world_bilinear(calib.lut_mouse, cx_px, cy_px)
             wall_dist = min(x_cm, ARENA_W_CM - x_cm, y_cm, ARENA_H_CM - y_cm)
 
-            # Quality score: darkness + morphology-aware area score
-            dark_score = min(mean_diff, 95.0) / 30.0
+            # Quality score: relative contrast + glare suppression + morphology-aware area score
+            dark_score = min(mean_rel, 0.50) / 0.14
+            if mean_bg > 140.0 and mean_rel < 0.21:
+                dark_score -= 1.8
             if 220 <= eval_area <= 1600:
                 area_score = 2.5
             elif eval_area > 1600:
@@ -793,20 +864,20 @@ def solve_viterbi(
     dp = np.full((n_frames, n_states), np.inf, dtype=np.float64)
     back = np.full((n_frames, n_states), -1, dtype=np.int8)
 
-    # Track the spatial position & run length carried by ST_OCC at each frame
+    # Track the spatial position, run length, and verified-track anchor flag carried by ST_OCC
+    STARTUP_FRAMES = 5
     occ_x = np.full(n_frames, ARENA_W_CM * 0.5, dtype=np.float64)
     occ_y = np.full(n_frames, ARENA_H_CM * 0.5, dtype=np.float64)
     occ_len = np.zeros(n_frames, dtype=np.int32)
+    occ_anchored = np.zeros(n_frames, dtype=bool)
 
     if cand_n[0] > 0:
         for k in range(int(cand_n[0])):
             dp[0, k] = -float(cand_q[0, k])
-        k0 = 0
-        occ_x[0], occ_y[0] = float(cand_x[0, k0]), float(cand_y[0, k0])
-        dp[0, ST_OCC] = 12.0
-    else:
-        dp[0, ST_OCC] = 2.5
+        occ_x[0], occ_y[0] = float(cand_x[0, 0]), float(cand_y[0, 0])
+    dp[0, ST_OCC] = 2.5
     occ_len[0] = 1
+    occ_anchored[0] = False
 
     INF = 1e18
     for t in range(1, n_frames):
@@ -814,12 +885,15 @@ def solve_viterbi(
         pk = int(cand_n[t - 1])
         ms = float(max_step[t])
         feq = float(frame_equiv[t])
+        startup_jump = (t == 1) or (t <= STARTUP_FRAMES and (pk == 0 or dt_eff[t] > 0.15))
+        ms_eff = 75.0 if startup_jump else ms
 
         # Visible -> Visible and ST_OCC -> Visible transitions
         p_occ_cost = float(dp[t - 1, ST_OCC])
         p_ox = float(occ_x[t - 1])
         p_oy = float(occ_y[t - 1])
         p_olen = int(occ_len[t - 1])
+        p_anchored = bool(occ_anchored[t - 1])
         occ_reach = min(30.0, 3.5 * p_olen + ms)
 
         for j in range(nk):
@@ -834,20 +908,25 @@ def solve_viterbi(
                 if pc >= INF * 0.5:
                     continue
                 d = float(np.hypot(xj - float(cand_x[t - 1, i]), yj - float(cand_y[t - 1, i])))
-                if d <= ms:
-                    c = pc + 0.15 * (d / feq) ** 2
+                if d <= ms_eff:
+                    c = pc if startup_jump else (pc + 0.15 * (d / feq) ** 2)
                     if c < best_c:
                         best_c = c
                         best_p = i
 
             if p_occ_cost < INF * 0.5:
                 d_occ = float(np.hypot(xj - p_ox, yj - p_oy))
-                if d_occ <= occ_reach:
+                if not p_anchored:
+                    c = p_occ_cost
+                    if c < best_c:
+                        best_c = c
+                        best_p = ST_OCC
+                elif d_occ <= occ_reach:
                     c = p_occ_cost + 0.10 * d_occ
                     if c < best_c:
                         best_c = c
                         best_p = ST_OCC
-                elif p_olen >= 45 and qj > 4.2:
+                elif p_olen >= 45 and qj > 3.6:
                     c = p_occ_cost + 6.0 + 0.05 * d_occ
                     if c < best_c:
                         best_c = c
@@ -861,6 +940,7 @@ def solve_viterbi(
         best_oc = INF
         best_op = -1
         best_ox, best_oy, best_ol = p_ox, p_oy, min(p_olen + 1, 1000)
+        best_oa = p_anchored
 
         for i in range(pk):
             pc = float(dp[t - 1, i])
@@ -873,6 +953,7 @@ def solve_viterbi(
                 best_ox = float(cand_x[t - 1, i])
                 best_oy = float(cand_y[t - 1, i])
                 best_ol = 1
+                best_oa = True
 
         if p_occ_cost < INF * 0.5 and p_olen < 90:
             c = p_occ_cost + 0.2
@@ -881,6 +962,7 @@ def solve_viterbi(
                 best_op = ST_OCC
                 best_ox, best_oy = p_ox, p_oy
                 best_ol = min(p_olen + 1, 1000)
+                best_oa = p_anchored
 
         if best_op == -1 and p_occ_cost < INF * 0.5:
             # Keep alive on degenerate all-occluded edge case
@@ -888,10 +970,12 @@ def solve_viterbi(
             best_op = ST_OCC
             best_ox, best_oy = p_ox, p_oy
             best_ol = min(p_olen + 1, 1000)
+            best_oa = p_anchored
 
         dp[t, ST_OCC] = best_oc + 2.5
         back[t, ST_OCC] = best_op
         occ_x[t], occ_y[t], occ_len[t] = best_ox, best_oy, best_ol
+        occ_anchored[t] = best_oa
 
     # Backtrack
     states = np.empty(n_frames, dtype=np.int8)
@@ -936,8 +1020,11 @@ def solve_viterbi(
             x_filled[a + 1 : b] = x_filled[a] + (x_filled[b] - x_filled[a]) * h
             y_filled[a + 1 : b] = y_filled[a] + (y_filled[b] - y_filled[a]) * h
 
-    # Segmented Savitzky-Golay smoothing across continuous segments (split on dt_eff > 0.25 s)
-    splits = [0] + list(np.where(dt_eff > 0.25)[0].astype(int)) + [n_frames]
+    # Segmented Savitzky-Golay smoothing across continuous segments (split on dt_eff > 0.25 s or startup jump)
+    split_pts = set(int(i) for i in np.where(dt_eff > 0.25)[0])
+    if n_frames > 1 and float(np.hypot(x_filled[1] - x_filled[0], y_filled[1] - y_filled[0])) > 8.0:
+        split_pts.add(1)
+    splits = [0] + sorted(split_pts) + [n_frames]
     x_smooth = x_filled.copy()
     y_smooth = y_filled.copy()
     for s0, s1 in zip(splits[:-1], splits[1:]):
@@ -1013,7 +1100,11 @@ def run_audit(
     )
     if stut_mask.any():
         stut_indices = np.where(stut_mask)[0] + 1
-        print(f"Stutter-dt (>0.25s) steps ({len(stut_indices)}): f=1 step={steps[0]:.2f}cm (dt={dt_eff[1]:.3f}s), f=966 step={steps[965]:.2f}cm (dt={dt_eff[966]:.3f}s), max={steps[stut_mask].max():.2f}cm")
+        max_stut_i = int(stut_indices[int(np.argmax(dt_eff[stut_indices]))])
+        print(
+            f"Stutter-dt (>0.25s) steps ({len(stut_indices)}): f=1 step={steps[0]:.2f}cm (dt={dt_eff[1]:.3f}s), "
+            f"max_dt f={max_stut_i} step={steps[max_stut_i-1]:.2f}cm (dt={dt_eff[max_stut_i]:.3f}s), max_step={steps[stut_mask].max():.2f}cm"
+        )
     print(f"Detected light transitions ({len(trans_idx)}): frames={trans_idx}{log_info}")
     print(f"Spotlight occupancy: Dark={spot_dark:.2f}%, Light ON={spot_light:.2f}%")
     print("======================\n")
@@ -1125,7 +1216,7 @@ class SchematicRenderer:
         t_start = max(0, t - trail_len + 1)
         span = max(1, t - t_start)
         for k in range(t_start, t):
-            if dt_eff[k + 1] > 0.4:
+            if dt_eff[k + 1] > 0.4 or np.hypot(float(x_arr[k + 1] - x_arr[k]), float(y_arr[k + 1] - y_arr[k])) > 10.0:
                 continue
             age = (k + 1 - t_start) / float(span)  # 0 (oldest) -> 1 (newest)
             b_col = int(round(140 * (1.0 - age) + 30 * age))

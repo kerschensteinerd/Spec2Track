@@ -8,7 +8,7 @@ Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** o
 
 | Tier | Purpose | Tool | Outputs |
 |---|---|---|---|
-| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
+| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
 | **Tier 2** | Stratified raw unannotated frames for blinded dual-rater human scoring + inter-rater noise floor | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json` |
 | **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication on large disagreements & one-sided dropouts | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json` (Wilson CIs + binomial test) |
 
@@ -113,4 +113,66 @@ python benchmark/adjudicate_blinded.py \
     --summarize ../predation/benchmark_results/tier3_blinded/tier3_scores_rater1.csv \
     --key ../predation/benchmark_results/tier3_blinded/tier3_key_DO_NOT_OPEN.csv \
     --out-dir ../predation/benchmark_results/tier3_blinded
+```
+
+---
+
+## 5. Multi-Session Looming Suite (`eval_looming.py`, Time-Aligned Full vs. Trim DLC)
+
+Evaluates frozen full-video Spec2Track `*_tracked.csv` outputs across all populated `looming_*` folders against raw DLC outputs run on 754-frame Adobe Premiere `Trim_*.mp4` clips (`29.97 fps` vs. `~29.78 fps` raw). Uses each video's 3D arena calibration (`Z = 1.5 cm` from `track_looming.py`), aligns `Trim_*.mp4` timestamps onto the full recording (`t_full = t0 + t_trim`, restricted strictly to `[0, T_end]`), maps DLC keypoints (`objectA` = torso, `bodypart4 -> 0.5*(bodypart2+bodypart3)` = heading), and applies identical escape kinematics (`reaction_time_s` at `speed > 40 cm/s` in `[0, 6] s`, `peak_escape_speed_cm_s`, `shelter_entry_latency_s`):
+
+```bash
+# 1. Run Tier 1 concordance + export 72 Tier 2 frames & 45 Tier 3 blinded A/B pairs
+python Spec2Track/benchmark/eval_looming.py --looming-dir looming
+
+# 2. Blinded Tier 2 landmark clicking (mouse torso and head)
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    looming/benchmark_results/tier2_blinded/tier2_blinded_manifest.csv \
+    --mode tier2 --landmarks mouse_torso mouse_head --rater rater1
+
+# 3. Unblind multi-video Tier 2 accuracy in px & cm
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    --score-tier2 looming/benchmark_results/tier2_blinded/tier2_human_rater1.csv \
+    --rater2 looming/benchmark_results/tier2_blinded/tier2_human_rater2.csv \
+    --key looming/benchmark_results/tier2_blinded/tier2_key_DO_NOT_OPEN.csv \
+    --eval-mode multi_point \
+    --out-dir looming/benchmark_results/tier2_blinded
+
+# 4. Blinded Tier 3 A/B adjudication & unblinding
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    looming/benchmark_results/tier3_blinded/tier3_blinded_manifest.csv --rater rater1
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    --summarize looming/benchmark_results/tier3_blinded/tier3_scores_rater1.csv \
+    --key looming/benchmark_results/tier3_blinded/tier3_key_DO_NOT_OPEN.csv \
+    --out-dir looming/benchmark_results/tier3_blinded
+```
+
+---
+
+## 6. Multi-Session Open-Field & H-Box Suites (`eval_openfield.py`, `eval_hbox.py`)
+
+Both suites evaluate frozen Spec2Track `*_tracked.csv` trajectories against raw uncorrected DLC through each session's 3D camera calibration (`Z = 1.5 cm`), reporting frame-level concordance and harmonized assay endpoints (light-cone avoidance in Open Field; dark/light Refuge-Corridor-Feeding Zone occupancy & 3-zone agreement in H-Box):
+
+```bash
+# Open Field (open_field_1..11): stitches 6 cropped DLC chunks + dlc_crop_offset_xy per session
+python Spec2Track/benchmark/eval_openfield.py --openfield-dir open_field
+
+# H-Box (h_box_1..6): restricts to active post-intro frames; summarizes Nov18 (n=5) & Jun15 (h_box_6)
+python Spec2Track/benchmark/eval_hbox.py --hbox-dir h_box
+
+# Optional blinded Tier 2 / Tier 3 packet export (e.g., 6 frames & 4 A/B pairs per video):
+python Spec2Track/benchmark/eval_openfield.py --openfield-dir open_field --tier2-per-video 6 --tier3-per-video 4
+python Spec2Track/benchmark/eval_hbox.py --hbox-dir h_box --tier2-per-video 8 --tier3-per-video 6
+
+# Blinded Tier 2 landmark clicking (Open Field example; replace open_field with h_box for H-Box)
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    open_field/benchmark_results/tier2_blinded/tier2_blinded_manifest.csv \
+    --mode tier2 --landmarks mouse_torso --rater rater1
+
+# Unblind Tier 2 accuracy in px & cm (pass --rater2 ... for dual-rater inter-rater noise floor)
+python Spec2Track/benchmark/adjudicate_blinded.py \
+    --score-tier2 open_field/benchmark_results/tier2_blinded/tier2_human_rater1.csv \
+    --key open_field/benchmark_results/tier2_blinded/tier2_key_DO_NOT_OPEN.csv \
+    --eval-mode multi_point \
+    --out-dir open_field/benchmark_results/tier2_blinded
 ```
