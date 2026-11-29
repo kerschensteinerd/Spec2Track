@@ -217,3 +217,34 @@ Quantifies physically/contextually impossible predictions across H-Box, Open Fie
 ```bash
 python Spec2Track/benchmark/eval_physical_plausibility.py --workspace-dir .
 ```
+
+---
+
+## 9. Zero-Shot Foundation-Model Benchmark (`SuperAnimal-TopViewMouse` & `SAM 2.1`)
+
+Reusable three-script pipeline comparing frozen **Spec2Track** and **Custom DLC** against zero-shot **DeepLabCut `SuperAnimal-TopViewMouse`** (`hrnet_w32` + `fasterrcnn_resnet50_fpn_v2`, `video_adapt=False`) and **official Meta `SAM 2.1`** (`facebook/sam2.1-hiera-base-plus`, single-click frame-0 prompt) across all **9 Looming sessions** (`20,436` frames) and **10 Predation sessions** (`5` mouse + `5` dunnart, `4,104` pre-capture frames):
+
+- **`run_superanimal_benchmark.py`**: Runs `deeplabcut.video_inference_superanimal` on CUDA/MPS/CPU across Looming and Predation videos, exports standardized 27-keypoint flat CSVs (`<session>_superanimal.csv`, preserving `-1.0` missing-detection sentinels transparently) and per-video timing JSONs (`<session>_timing.json`).
+- **`run_sam2_benchmark.py`**:
+  - `--prepare-prompts`: Seeds 1-click frame-0 prompts from calibrated positions, verifies initial single-frame masks, writes `init_prompts.json`, and saves the 19-panel montage `sam2_init_prompts_and_masks.png`.
+  - `--run`: Propagates `facebook/sam2.1-hiera-base-plus` across every video (including a Blackwell `cudnn_sdp` guard for CUDA `bfloat16`), extracting mask centroids, areas, connected-component counts, bounding boxes, and logits into `<session>_sam2.csv` + `<session>_timing.json`.
+- **`eval_foundation_models.py`**: Evaluates all four methods through the exact same 3D arena camera calibrators (`Z = 1.5 cm` predator/mouse, `Z = 0.0 cm` cricket) on Tier 2 blinded human ground truth (reproducing existing Spec2Track/DLC RMSE within `0.001 cm`, with `--looming-rater2` and `--predation-rater2` ready for dual-rater scoring), full-session physical plausibility + Pareto sweeps (`L ∈ {0.0, 0.1, 0.2, 0.4, 0.6, 0.8, 0.9, 0.95}`), harmonized downstream biological endpoints, same-machine/cluster throughput, and publication summary figures (`foundation_models_comparison_overview.png`, `foundation_models_visual_examples.png`).
+
+```bash
+# 1. Run SuperAnimal-TopViewMouse inference (GPU recommended)
+python Spec2Track/benchmark/run_superanimal_benchmark.py \
+    --data-root . --out-dir benchmark_results/foundation_models/superanimal \
+    --device cuda:0 --batch-size 32 --detector-batch-size 16 --skip-existing
+
+# 2. Generate & visually verify SAM 2.1 frame-0 single-click prompts, then propagate
+python Spec2Track/benchmark/run_sam2_benchmark.py \
+    --prepare-prompts --data-root . --spec-root Spec2Track \
+    --out-dir benchmark_results/foundation_models/sam2 --device cpu
+python Spec2Track/benchmark/run_sam2_benchmark.py \
+    --run --data-root . --prompts-json benchmark_results/foundation_models/sam2/init_prompts.json \
+    --out-dir benchmark_results/foundation_models/sam2 --device cuda --dtype bfloat16 --skip-existing
+
+# 3. Run unified 4-way evaluation & generate comparison figures (add --looming-rater2 / --predation-rater2 when available)
+python Spec2Track/benchmark/eval_foundation_models.py \
+    --workspace-dir . --foundation-dir benchmark_results/foundation_models
+```
