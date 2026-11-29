@@ -2,7 +2,7 @@
 
 **From structured assay specifications to frozen, standalone behavioral trackers.**
 
-[Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Specification Scaffold](prompts/spec_scaffold.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md)
+[Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md)
 
 ---
 
@@ -22,7 +22,7 @@ Quantitative behavioral analysis mirrors a broader shift across scientific AI—
 
 **Spec2Track resolves this trade-off with a generalist-at-synthesis, frozen-specialist-at-runtime architecture:**
 
-1. **Development (one-time per assay — generalist compilation):** Across scientific domains, multimodal generalists are increasingly overtaking narrow domain specialists precisely because researchers can communicate rich experimental context in natural language. In Spec2Track, the scientist supplies the full task design, metric arena layout, optics, distractors, and physical constraints in a structured [Assay Specification (`spec.md`)](prompts/spec_scaffold.md). Inspecting representative frames alongside that specification, the MLLM compiles those priors into a bespoke Python/OpenCV tracker with built-in self-calibration and QC overlays, refining edge cases through brief timestamped visual feedback.
+1. **Development (one-time per assay — generalist compilation):** Across scientific domains, multimodal generalists are increasingly overtaking narrow domain specialists precisely because researchers can communicate rich experimental context in natural language. In Spec2Track, the scientist supplies the full task design, metric arena layout, optics, distractors, and physical constraints in a structured [Assay Prompt (`spec.md`)](prompts/spec2track_assay_prompt.md) paired with the fixed [Development Protocol](prompts/spec2track_development_protocol.md). Inspecting representative frames alongside that specification, the MLLM compiles those priors into a bespoke Python/OpenCV tracker with built-in self-calibration and QC overlays, refining edge cases through brief timestamped visual feedback.
 2. **Runtime (unlimited recordings — frozen deterministic specialist):** Once validated, the resulting script is **frozen**. It runs entirely locally on a standard CPU using six pinned scientific Python packages—with **zero LLM or external API calls**, **$0 marginal cost**, and full code auditability.
 
 ---
@@ -31,7 +31,7 @@ Quantitative behavioral analysis mirrors a broader shift across scientific AI—
 
 | Aspect | Phase 1: Agentic Development | Phase 2: Frozen Local Runtime |
 |---|---|---|
-| **Primary Inputs** | Structured [`spec.md`](prompts/spec_scaffold.md) + sample recordings | Unseen session videos (single files or batch folders) |
+| **Primary Inputs** | Structured [`spec.md`](prompts/spec2track_assay_prompt.md) + [`spec2track_development_protocol.md`](prompts/spec2track_development_protocol.md) + sample recordings | Unseen session videos (single files or batch folders) |
 | **AI / Vision Usage** | Multimodal LLM inspects frames, `_cal_overlay.png`, & `_spotcheck.png` | **None** (100% deterministic classical CV + optimization) |
 | **Human Involvement** | Defines geometry/readout; reviews overlays via timestamped feedback | Launches GUI or CLI; checks terminal QC summary & spot-checks |
 | **Manual Frame Labels** | **Zero** (no supervised keypoint/mask training set) | **None** |
@@ -237,10 +237,10 @@ python assays/mice/pole_descent/track_pole_descent.py path/to/video.mp4 --calibr
 
 ## Developing a New Assay Tracker
 
-1. **Copy the specification template:** Duplicate [`prompts/spec_scaffold.md`](prompts/spec_scaffold.md) into `assays/<species>/<new_assay>/spec.md`.
-2. **Describe geometry & edge cases:** Specify metric dimensions, coordinate origin, illumination/stimuli, known distractors (reflections, glare, tethers), and occlusion policy.
-3. **Run the agentic synthesis loop:** Have a multimodal, code-executing LLM inspect sample frames, generate the standalone Python tracker, and self-verify `_cal_overlay.png`, `_spotcheck.png`, and session-wide jump/RMSE checks.
-4. **Review, iterate & freeze:** Inspect `_tracked.mp4` overlays (optionally exporting structured `.md` + PNG contact sheets with [`utils/review_tracked_video.py`](utils/review_tracked_video.py)), confirm zero regressions on previous clips, freeze the final script for offline deployment, and optionally apply rare post-hoc manual fixes via [`utils/edit_tracked_video.py`](utils/edit_tracked_video.py).
+1. **Copy the specification template:** Duplicate [`prompts/spec2track_assay_prompt.md`](prompts/spec2track_assay_prompt.md) into `assays/<species>/<new_assay>/spec.md`.
+2. **Describe geometry & edge cases:** Specify biological readouts, raw-input/held-out splits, anatomical/optical cues, coordinate/angular conventions, distractors, and `NaN`-vs.-inferred state policies.
+3. **Run the agentic synthesis loop:** Provide `spec.md`, the fixed [`prompts/spec2track_development_protocol.md`](prompts/spec2track_development_protocol.md), and development videos to a multimodal, code-executing LLM to inspect sample frames, generate the standalone Python tracker, and self-verify `_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`, and session-wide QC checks.
+4. **Review, iterate & freeze:** Inspect overlays (optionally exporting structured `<stem>_feedback.md` + PNG contact sheets with [`utils/review_tracked_video.py`](utils/review_tracked_video.py)), confirm zero regressions on previous clips, freeze the final script for offline deployment, and optionally apply rare post-hoc manual fixes via [`utils/edit_tracked_video.py`](utils/edit_tracked_video.py).
 
 ---
 
@@ -255,8 +255,9 @@ Spec2Track/
 │   ├── workflow_guide.md                 # End-to-end protocol for building & freezing trackers
 │   └── images/                           # Architecture diagram, gallery, & QC examples
 ├── prompts/
-│   ├── README.md                         # Overview of specification-driven synthesis
-│   └── spec_scaffold.md                  # Reusable 8-part assay specification template
+│   ├── README.md                              # Overview of two-layer prompt architecture
+│   ├── spec2track_development_protocol.md     # Fixed assay-invariant development, CLI/GUI & QC rules
+│   └── spec2track_assay_prompt.md             # Streamlined 7-part assay prompt template
 ├── assays/
 │   ├── mice/
 │   │   ├── h_box/                        # H-Box tracker, ref background, spec, README

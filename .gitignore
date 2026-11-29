@@ -36,3 +36,11 @@ Thumbs.db
 # Downstream per-assay analysis scripts and benchmark outputs
 analyze_*.py
 benchmark_results/
+
+# Prospective ablation workspace and Figure 5 manuscript generation artifacts
+ablation_study/
+summarize_figure5.py
+eval_ablation_*.py
+figure5_*
+*figure5*
+*fig5*

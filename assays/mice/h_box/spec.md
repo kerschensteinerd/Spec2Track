@@ -1,6 +1,6 @@
 # H-Box Assay Specification (Archived Development Prompt)
 
-*Note: Original free-form specification used to synthesize [`track_hbox.py`](track_hbox.py) prior to formalizing [`prompts/spec_scaffold.md`](../../../prompts/spec_scaffold.md).*
+*Note: Original free-form specification used to synthesize [`track_hbox.py`](track_hbox.py) prior to formalizing [`prompts/spec2track_assay_prompt.md`](../../../prompts/spec2track_assay_prompt.md).*
 
 ```text
 Please use your vision capabilities to track the mouse in the videos (included in the folder) in the H-Box arena. The arena has a refuge on the left (20 x 20 cm), a transition corridor in the middle (35 cm long, 5 cm wide), and a feeding zone (15 x 15 cm), including a FED3 device integrated in the back (right) wall. The height of the arena is 35 cm throughout. The camera is mounted above the arena. It has a wide-angle lens introducing distortion. The movie is filmed under IR illumination. At some points of the video visible light is turned on in the corridor and feeding zone for around 20 min at a time. The mouse is introduced into the arena shortly after the start of the video.

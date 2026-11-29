@@ -1,22 +1,23 @@
 # Assay Specifications (`prompts/`)
 
-In **Spec2Track**, each behavioral tracker begins as an **assay specification** (`spec.md`) rather than a dataset of manually labeled training frames. A specification formalizes:
+In **Spec2Track**, prompt engineering uses a clean **two-layer architecture**:
 
-1. **Biological readout & accuracy priorities** (e.g., compartment occupancy, pupil diameter, depth-indexed choice, escape speed/heading)
-2. **Development recordings & cross-session variation** (what shifts or drifts across sessions and must auto-calibrate)
-3. **Target definition & motion constraints** (e.g., torso center excluding head/tail, continuous physical motion)
-4. **Arena geometry, camera optics & coordinate frame** (metric dimensions, wall heights, origin, distortion)
-5. **Illumination, stimuli & known distractors** (wall reflections, glare, corneal glints, experimenter hands)
-6. **Absence / occlusion policy** (infer behind walls as `occluded` vs. mask as `blink` / `NaN`)
-7. **Required CSV, movie & QC outputs**
-8. **Development & runtime constraints** (inspect-first, automated visual/quantitative self-QC, zero runtime AI/API calls)
+1. **Assay-Invariant Development Protocol ([`spec2track_development_protocol.md`](spec2track_development_protocol.md)):** Fixed engineering rules shared across all assays—inspect-first frame grounding, raw-input and held-out seals, physical-first CV priors (scale invariance, 3D distortion/glare rejection, epoch backgrounds, DP continuity, `NaN` discipline), standardized CSV/`mp4v` outputs (`--from-csv`, `--video-stride`), mandatory 3-artifact QC (`_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`), CLI/lazy-`tkinter` GUI contracts, and the self-verification + feedback loop.
+2. **Domain-Focused 7-Section Assay Prompt Template ([`spec2track_assay_prompt.md`](spec2track_assay_prompt.md)):** A lean, zero-boilerplate template capturing only what varies by experiment:
+   1. **Biological readout & accuracy priorities** (which measurement must survive tracking error)
+   2. **Recordings, raw-input rules & held-out split** (condition manifest + cross-session variation)
+   3. **Target anatomy, landmarks & kinematics** (including optical/anatomical cues & motion constraints)
+   4. **Camera optics, spatial calibration & coordinate conventions** (origin, axes, `0°`/`+CCW`, handedness)
+   5. **Illumination, stimuli/epochs & known distractors** (wall reflections, glare, flashes, meniscus, artifacts)
+   6. **Edge-case state machine** (`NaN` vs. inferred/partial coordinate policy)
+   7. **Assay-specific outputs & acceptance tolerances** (domain CSV columns, layout/stride, QC targets)
 
-## Using the Scaffold
+## Using the Two-Layer Scaffold
 
-1. Copy [`spec_scaffold.md`](spec_scaffold.md) into a new species/assay folder (e.g., `assays/<species>/<your_assay>/spec.md`).
-2. Fill in the bracketed fields for your rig, animals, and endpoints.
-3. Provide the specification and sample development videos to a multimodal, code-executing LLM agent.
-4. Review `_cal_overlay.png` and `_spotcheck.png`, supply timestamped feedback if needed, and freeze the resulting standalone Python script.
+1. Copy [`spec2track_assay_prompt.md`](spec2track_assay_prompt.md) into a new species/assay folder (e.g., `assays/<species>/<your_assay>/spec.md`).
+2. Fill in the bracketed domain fields for your rig, animals, and endpoints.
+3. Provide both `spec.md` and [`spec2track_development_protocol.md`](spec2track_development_protocol.md) plus your sample development videos to a multimodal, code-executing LLM agent.
+4. Review `_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`, and `_tracked.mp4` (using [`review_tracked_video.py`](../utils/review_tracked_video.py) to export `<stem>_feedback.md` if needed), and freeze the resulting standalone Python script.
 
 See the [Workflow Guide](../docs/workflow_guide.md) for the full step-by-step protocol.
 
