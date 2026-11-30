@@ -745,45 +745,47 @@ def make_overview_plot(
     ax_a.legend(loc="upper left", bbox_to_anchor=(0.0, 0.86), fontsize=7.8, frameon=True, framealpha=0.9)
     ax_a.grid(axis="y", linestyle=":", alpha=0.45)
 
-    # --- Panel B: Downstream rheotaxis upstream orientation concordance (OFF vs ON) ---
+    # --- Panel B: Acquisition-valid in-chamber rheotaxis orientation concordance (OFF vs ON) ---
     ax_b = fig.add_subplot(gs[0, 1])
     for split_val, clr, split_lbl in [("dev", "#1b6ca8", "Dev (1–3)"), ("held_out", "#b2182b", "Held-Out (4–7)")]:
         sub = ep_df[ep_df["split"] == split_val]
         ax_b.scatter(
-            sub["dlc_upstream_cos_OFF"], sub["spec_upstream_cos_OFF"],
+            sub["dlc_fov_upstream_cos_OFF"], sub["spec_fov_upstream_cos_OFF"],
             s=58, facecolors="none", edgecolors=clr, linewidths=1.7, marker="o",
             label=f"{split_lbl} Static (OFF)",
         )
         ax_b.scatter(
-            sub["dlc_upstream_cos_ON"], sub["spec_upstream_cos_ON"],
+            sub["dlc_fov_upstream_cos_ON"], sub["spec_fov_upstream_cos_ON"],
             s=62, color=clr, edgecolors="white", linewidths=0.7, marker="s",
             label=f"{split_lbl} Flow (ON)",
         )
-    all_dlc_cos = np.r_[ep_df["dlc_upstream_cos_OFF"].to_numpy(float), ep_df["dlc_upstream_cos_ON"].to_numpy(float)]
-    all_s2t_cos = np.r_[ep_df["spec_upstream_cos_OFF"].to_numpy(float), ep_df["spec_upstream_cos_ON"].to_numpy(float)]
-    lo = min(-0.05, float(np.nanmin(np.r_[all_dlc_cos, all_s2t_cos])) - 0.08)
-    hi = max(1.02, float(np.nanmax(np.r_[all_dlc_cos, all_s2t_cos])) + 0.06)
+    all_dlc_cos = np.r_[ep_df["dlc_fov_upstream_cos_OFF"].to_numpy(float), ep_df["dlc_fov_upstream_cos_ON"].to_numpy(float)]
+    all_s2t_cos = np.r_[ep_df["spec_fov_upstream_cos_OFF"].to_numpy(float), ep_df["spec_fov_upstream_cos_ON"].to_numpy(float)]
+    valid_b = np.isfinite(all_dlc_cos) & np.isfinite(all_s2t_cos)
+    lo = min(-0.15, float(np.nanmin(np.r_[all_dlc_cos[valid_b], all_s2t_cos[valid_b]])) - 0.08)
+    hi = max(1.02, float(np.nanmax(np.r_[all_dlc_cos[valid_b], all_s2t_cos[valid_b]])) + 0.06)
     ax_b.plot([lo, hi], [lo, hi], linestyle="--", color="#666666", linewidth=1.1, label="Identity (y = x)")
     r_cos = safe_pearson(all_dlc_cos, all_s2t_cos)
     mae_cos = float(np.nanmean(np.abs(all_s2t_cos - all_dlc_cos)))
     ax_b.set_xlim(lo, hi)
     ax_b.set_ylim(lo, hi)
     for _, er in ep_df.iterrows():
-        if str(er["fish_id"]) in ("f10_2", "f2_4"):
-            dx_on = float(er["dlc_upstream_cos_ON"])
-            sy_on = float(er["spec_upstream_cos_ON"])
-            ax_b.annotate(
-                f"{er['fish_id']} (ON)",
-                (dx_on, sy_on),
-                textcoords="offset points", xytext=(7, -3),
-                fontsize=7.6, color="#67000d", fontweight="bold",
-            )
+        for ep_tag in ("OFF", "ON"):
+            dx_v = float(er[f"dlc_fov_upstream_cos_{ep_tag}"])
+            sy_v = float(er[f"spec_fov_upstream_cos_{ep_tag}"])
+            if math.isfinite(dx_v) and math.isfinite(sy_v) and abs(sy_v - dx_v) > 0.15:
+                ax_b.annotate(
+                    f"{er['fish_id']} ({ep_tag})",
+                    (dx_v, sy_v),
+                    textcoords="offset points", xytext=(7, -4),
+                    fontsize=7.6, color="#67000d", fontweight="bold",
+                )
     ax_b.set_xlabel("Collaborator DLC Upstream Index ⟨cos θ_rel⟩", fontsize=9.5)
     ax_b.set_ylabel("Spec2Track Upstream Index ⟨cos θ_rel⟩", fontsize=9.5)
-    ax_b.set_title("B. Downstream Rheotaxis Endpoint (N = 7 Fish × 2 Epochs)", fontsize=10.5, fontweight="bold", loc="left", pad=8)
+    ax_b.set_title("B. In-Chamber Rheotaxis Endpoint (Excl. Edge Exits)", fontsize=10.5, fontweight="bold", loc="left", pad=8)
     ax_b.text(
-        0.03, 0.96, f"All epochs: r = {r_cos:.3f}, MAE = {mae_cos:.3f}",
-        transform=ax_b.transAxes, ha="left", va="top", fontsize=8.4,
+        0.03, 0.96, f"In-chamber epochs: r = {r_cos:.3f}, MAE = {mae_cos:.3f}",
+        transform=ax_b.transAxes, ha="left", va="top", fontsize=8.3,
         bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="#cccccc", alpha=0.92),
     )
     ax_b.legend(loc="upper left", bbox_to_anchor=(0.02, 0.87), fontsize=7.4, frameon=True, framealpha=0.92)
@@ -1000,8 +1002,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
             np.nan,
         )
 
+        # Calibrated acquisition-valid in-chamber FOV bounds (excluding top/bottom border & mesh exits)
+        fov_y_lo = float(calib.mesh_y_top)
+        fov_y_hi = float(min(img_h - 30, calib.mesh_y_bot + 20))
+        s_in_fov = s_head_present & (s_hy_px >= fov_y_lo) & (s_hy_px <= fov_y_hi)
+        d_in_fov = dlc["eyes_valid"] & (dlc["y_em_px"] >= fov_y_lo) & (dlc["y_em_px"] <= fov_y_hi)
+
         regimes = {
             "all": np.ones(n_frames, dtype=bool),
+            "in_chamber_fov": s_in_fov & d_in_fov,
             "static_OFF": wf == "OFF",
             "flow_ON": wf == "ON",
             "meniscus_onset": (time_s >= FLOW_ONSET_S) & (time_s <= MENISCUS_END_S),
@@ -1040,12 +1049,20 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     row["cos_pearson_r"] = round(safe_pearson(np.cos(np.radians(s_rel[mm])), np.cos(np.radians(dlc["rel_eye_perp"][mm]))), 4) if int(mm.sum()) >= 3 else None
                 frame_metric_rows.append(row)
 
-        # Tier 1B Harmonized Endpoints
+        # Tier 1B Harmonized Endpoints (both acquisition-valid in-chamber FOV and all-frame sensitivity)
         s2t_ep = _compute_method_endpoints(wf, s_hx_mm, s_hy_mm, s_head_present, s_rel, s_tip_ang, s_tail_tracked, fps)
         dlc_ep = _compute_method_endpoints(
             wf, dlc["x_em_mm"], dlc["y_em_mm"], dlc["eyes_valid"],
             dlc["rel_eye_perp"], dlc["tail_tip_ang_deg"], dlc["full_tail_valid"], fps,
         )
+        s2t_fov_ep = _compute_method_endpoints(
+            wf, s_hx_mm, s_hy_mm, s_in_fov, s_rel, s_tip_ang, s_in_fov & s_tail_tracked, fps,
+        )
+        dlc_fov_ep = _compute_method_endpoints(
+            wf, dlc["x_em_mm"], dlc["y_em_mm"], d_in_fov,
+            dlc["rel_eye_perp"], dlc["tail_tip_ang_deg"], d_in_fov & dlc["full_tail_valid"], fps,
+        )
+        on_mask = wf == "ON"
         ep_row: Dict[str, Any] = {
             "session": sname,
             "fish_id": meta["fish_id"],
@@ -1055,6 +1072,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "chamber_x_left_px": round(ch_left, 1),
             "chamber_x_right_px": round(ch_right, 1),
             "chamber_width_mm": round((ch_right - ch_left) * MM_PER_PX, 2),
+            "fov_y_lo_px": round(fov_y_lo, 1),
+            "fov_y_hi_px": round(fov_y_hi, 1),
+            "acq_clipped_or_mesh_ON_pct": round(100.0 * float(np.mean(~s_in_fov[on_mask])), 2),
+            "dlc_acq_clipped_or_mesh_ON_pct": round(100.0 * float(np.mean(~d_in_fov[on_mask])), 2),
             "spec_head_present_pct": round(100.0 * float(s_head_present.mean()), 2),
             "spec_head_visible_pct": round(100.0 * float(s_head_vis.mean()), 2),
             "spec_tail_visible_pct": round(100.0 * float(s_tail_vis.mean()), 2),
@@ -1071,6 +1092,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
             ep_row[f"spec_{k}"] = v
         for k, v in dlc_ep.items():
             ep_row[f"dlc_{k}"] = v
+        for k, v in s2t_fov_ep.items():
+            ep_row[f"spec_fov_{k}"] = v
+        for k, v in dlc_fov_ep.items():
+            ep_row[f"dlc_fov_{k}"] = v
         endpoint_rows.append(ep_row)
 
         # Physical Plausibility Audit (Spec2Track + DLC across L thresholds)
@@ -1322,17 +1347,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
     sweep_df = pd.DataFrame(sweep_summary_rows)
     plaus_sess_df = pd.DataFrame(plausibility_per_session_rows)
 
-    def _summarize_cohort(mask_q: pd.Series, mask_ep: pd.Series) -> Dict[str, Any]:
-        qs = q_df[mask_q]
-        es = ep_df[mask_ep]
+    def _endpoint_concordance_table(es: pd.DataFrame, pfx: str) -> Dict[str, Any]:
         ep_conc: Dict[str, Any] = {}
         for ep_name in (
             "upstream_cos_OFF", "upstream_cos_ON", "delta_upstream_cos",
             "frac_upstream45_ON", "mean_speed_OFF_mm_s", "mean_speed_ON_mm_s",
             "swim_bout_rate_ON_hz", "tail_tip_rms_ON_deg",
         ):
-            sv = pd.to_numeric(es[f"spec_{ep_name}"], errors="coerce").to_numpy(float)
-            dv = pd.to_numeric(es[f"dlc_{ep_name}"], errors="coerce").to_numpy(float)
+            sv = pd.to_numeric(es[f"spec_{pfx}{ep_name}"], errors="coerce").to_numpy(float)
+            dv = pd.to_numeric(es[f"dlc_{pfx}{ep_name}"], errors="coerce").to_numpy(float)
             vv = np.isfinite(sv) & np.isfinite(dv)
             if int(vv.sum()) >= 3:
                 w_p = None
@@ -1351,6 +1374,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     "spearman_r": round(_safe_spearman(sv[vv], dv[vv]), 4),
                     "wilcoxon_p": w_p,
                 }
+        return ep_conc
+
+    def _summarize_cohort(mask_q: pd.Series, mask_ep: pd.Series) -> Dict[str, Any]:
+        qs = q_df[mask_q]
+        es = ep_df[mask_ep]
+        ep_fov = _endpoint_concordance_table(es, "fov_")
+        ep_all = _endpoint_concordance_table(es, "")
         return {
             "n_sessions": int(len(qs)),
             "head_med_px_median": round(float(qs["head_med_px"].median()), 3),
@@ -1364,7 +1394,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "spec_tail_tracked_pct_mean": round(float(qs["spec_tail_tracked_pct"].mean()), 2),
             "dlc_full_tail9_valid_pct_mean": round(float(qs["dlc_full_tail9_valid_pct"].mean()), 2),
             "dlc_tailend_valid_pct_mean": round(float(qs["dlc_tailend_valid_pct"].mean()), 2),
-            "endpoint_concordance": ep_conc,
+            "acq_clipped_or_mesh_ON_pct_mean": round(float(es["acq_clipped_or_mesh_ON_pct"].mean()), 2),
+            "endpoint_concordance_in_chamber_fov": ep_fov,
+            "endpoint_concordance_all_frames": ep_all,
         }
 
     summary = {

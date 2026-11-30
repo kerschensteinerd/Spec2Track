@@ -1570,11 +1570,19 @@ def pass2_fine_track(
         bg_roi = calib.select_bg_patch(t, y0, y1, x0, x1)
         diff, bg_aligned = _net_aligned_diff(bg_roi, g_roi, y0, calib, t, (px - x0, py - y0))
         diff_clean = _suppress_vertical_meniscus(diff, x0, calib.men_x_left, calib.men_x_right)
-        if suppress_mesh_jitter and t >= calib.flow_onset_frame:
+        if t >= calib.flow_onset_frame:
             j_p = calib.flow_mesh_jitter[y0:y1, x0:x1]
-            if np.any(j_p > 12.0):
-                j_thr = np.where(g_roi <= 28, 0.72 * j_p, 1.10 * j_p)
-                diff_clean = np.where((j_p > 12.0) & (diff_clean.astype(np.float32) < j_thr), 0, diff_clean).astype(np.uint8)
+            if suppress_mesh_jitter:
+                if np.any(j_p > 12.0):
+                    j_thr = np.where(g_roi <= 28, 0.72 * j_p, 1.10 * j_p)
+                    diff_clean = np.where((j_p > 12.0) & (diff_clean.astype(np.float32) < j_thr), 0, diff_clean).astype(np.uint8)
+            elif np.any(j_p > 18.0):
+                # In locked mode, keep pitch-dark larval eyes (g<=32) untouched while attenuating empty fluttering mesh knots
+                diff_clean = np.where(
+                    (j_p > 18.0) & (g_roi > 32) & (diff_clean.astype(np.float32) < 0.90 * j_p),
+                    0,
+                    diff_clean,
+                ).astype(np.uint8)
         bh = cv2.morphologyEx(g_roi, cv2.MORPH_BLACKHAT, K_BLACKHAT)
         fg_gate = cv2.dilate(diff_clean, np.ones((5, 5), dtype=np.uint8))
         bh_fg = np.minimum(bh, np.clip(fg_gate.astype(np.float32) * 1.6 + 6.0, 0.0, 255.0).astype(np.uint8))
@@ -1726,13 +1734,18 @@ def pass2_fine_track(
             eye_b_x_px[t], eye_b_y_px[t] = eb_x, eb_y
             cand_a_rad[t] = hdg
             pair_sc[t] = sc
+            ys_pol = y0 + np.arange(diff_clean.shape[0])
+            pol_bad = (ys_pol < 6) | (ys_pol > h - 7)
+            if calib.mesh_y_top <= hy_abs <= calib.mesh_y_bot:
+                pol_bad = pol_bad | (ys_pol < calib.mesh_y_top) | (ys_pol > calib.mesh_y_bot)
+            pol_diff = np.where(pol_bad[:, None], 0, diff_clean)
             ev_p, ev_n = _measure_trunk_polarity(
-                diff_clean,
+                pol_diff,
                 hx_abs - x0,
                 hy_abs - y0,
                 hdg,
-                valid_x_lo=float(calib.chamber_x_left - x0),
-                valid_x_hi=float(calib.chamber_x_right - x0),
+                valid_x_lo=float(calib.chamber_x_left - SOFT_WALL_MARGIN_PX - x0),
+                valid_x_hi=float(calib.chamber_x_right + SOFT_WALL_MARGIN_PX - x0),
             )
             ev_pos[t], ev_neg[t] = ev_p, ev_n
 
