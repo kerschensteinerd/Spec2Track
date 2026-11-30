@@ -293,6 +293,7 @@ Spec2Track/
 │   ├── eval_pole_descent.py              # Multi-session 3D pole descent calibration & continuity audit
 │   ├── eval_physical_plausibility.py     # Cross-assay out-of-arena & teleportation audit
 │   ├── eval_throughput_determinism.py    # All-10-assay AST purity, CPU throughput & SHA-256 determinism suite
+│   ├── eval_multirater_consensus.py      # 3-rater Tier 2/3 consensus, Fleiss' kappa, Gwet's AC1 & R2-R3 sensitivity
 │   ├── run_superanimal_benchmark.py      # Zero-shot DLC SuperAnimal-TopViewMouse runner
 │   ├── run_sam2_benchmark.py             # Official Meta SAM 2.1 prompt & propagation runner
 │   └── eval_foundation_models.py         # Unified 4-way benchmark (Spec2Track, DLC, SuperAnimal, SAM 2.1)

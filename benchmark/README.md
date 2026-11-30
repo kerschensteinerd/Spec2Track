@@ -9,8 +9,8 @@ Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** o
 | Tier | Purpose | Tool | Outputs |
 |---|---|---|---|
 | **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` / `eval_pupil.py` / `eval_rheotaxis.py` / `eval_zfish_okr.py` / `eval_pole_descent.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
-| **Tier 2** | Stratified raw unannotated frames for blinded dual-rater human scoring + inter-rater noise floor | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json` |
-| **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication on large disagreements & one-sided dropouts | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json` (Wilson CIs + binomial test) |
+| **Tier 2** | Stratified raw unannotated frames for blinded multi-rater human scoring, consensus truth, & inter-rater noise floors | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` + `eval_multirater_consensus.py` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json`, `tier2_multirater_table.csv` |
+| **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication, 3-rater majority consensus & Fleiss' κ / Gwet's AC1 | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` + `eval_multirater_consensus.py` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json`, `tier3_multirater_table.csv` |
 
 ---
 
@@ -287,4 +287,14 @@ python Spec2Track/benchmark/run_sam2_benchmark.py \
 # 3. Run unified 4-way evaluation & generate comparison figures (add --looming-rater2 / --predation-rater2 when available)
 python Spec2Track/benchmark/eval_foundation_models.py \
     --workspace-dir . --foundation-dir benchmark_results/foundation_models
+```
+
+---
+
+## 14. Multi-Rater (3-Rater) Consensus & Inter-Rater Reliability (`eval_multirater_consensus.py`)
+
+Aggregates blinded Tier 2 landmark CSVs (`5` assays, `338` frames) and Tier 3 blinded A/B scores (`3` assays, `143` pairs) across three independent human raters (`rater1,rater2,rater3`) without modifying individual rater CSVs. Computes 3-rater median/majority consensus ground truth, all three pairwise human noise floors (highlighting independent non-author `R2–R3` reliability), author-excluded `R2+R3` sensitivity analyses, Tier 3 95% Wilson CIs & exact binomial tests, Fleiss' κ, and Gwet's AC1, exporting `multirater_summary.json`, `tier2_multirater_table.csv`, `tier3_multirater_table.csv`, `tier3_multirater_votes.csv`, and `multirater_overview.{png,pdf}`:
+
+```bash
+python Spec2Track/benchmark/eval_multirater_consensus.py --workspace-dir .
 ```
