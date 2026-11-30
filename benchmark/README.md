@@ -8,7 +8,7 @@ Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** o
 
 | Tier | Purpose | Tool | Outputs |
 |---|---|---|---|
-| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` / `eval_pupil.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
+| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` / `eval_pupil.py` / `eval_rheotaxis.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
 | **Tier 2** | Stratified raw unannotated frames for blinded dual-rater human scoring + inter-rater noise floor | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json` |
 | **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication on large disagreements & one-sided dropouts | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json` (Wilson CIs + binomial test) |
 
@@ -210,7 +210,17 @@ python Spec2Track/benchmark/adjudicate_blinded.py \
 
 ---
 
-## 8. Cross-Assay Physical & Contextual Plausibility Audit (`eval_physical_plausibility.py`)
+## 8. Multi-Session Larval Zebrafish Rheotaxis Suite (`eval_rheotaxis.py`)
+
+Evaluates frozen Spec2Track `*_tracked.csv` outputs across `zfish_rheotaxis_1..7` (`69,986` frames @ `500 fps`, `0.0313253 mm/px`) against raw uncorrected collaborator DeepLabCut outputs (`DLC_resnet50_500fps_free-swimmingJun26shuffle1_200000`) without treating DLC as ground truth. Harmonizes `head` ↔ `eye_mid` (`0.5*(lefteye+righteye)`), individual eye positions, `heading_deg` ↔ `eye_perp` (orthogonal to `righteye -> lefteye`), and definition-invariant perpendicular tail-midline distance + cumulative tail tip angle. Reports calibrated `in_chamber_fov` (`y` between `mesh_y_top` and `min(H-30, mesh_y_bot+20)`) as the primary acquisition-valid biological endpoint comparison alongside `all_frames` sensitivity checks and a cross-method physical/anatomical plausibility sweep (`L in [0.0, 0.95]`):
+
+```bash
+python Spec2Track/benchmark/eval_rheotaxis.py --rheotaxis-dir zfish_rheotaxis
+```
+
+---
+
+## 9. Cross-Assay Physical & Contextual Plausibility Audit (`eval_physical_plausibility.py`)
 
 Quantifies physically/contextually impossible predictions across H-Box, Open Field, Looming, and Predation (out-of-arena localization, non-stutter 1-frame teleportation, H-Box `not_present` pre-intro phantoms, and DLC's dropout-vs.-violation trade-off across likelihood thresholds `L ∈ [0.0, 0.95]`):
 
@@ -220,7 +230,7 @@ python Spec2Track/benchmark/eval_physical_plausibility.py --workspace-dir .
 
 ---
 
-## 9. Zero-Shot Foundation-Model Benchmark (`SuperAnimal-TopViewMouse` & `SAM 2.1`)
+## 10. Zero-Shot Foundation-Model Benchmark (`SuperAnimal-TopViewMouse` & `SAM 2.1`)
 
 Reusable three-script pipeline comparing frozen **Spec2Track** and **Custom DLC** against zero-shot **DeepLabCut `SuperAnimal-TopViewMouse`** (`hrnet_w32` + `fasterrcnn_resnet50_fpn_v2`, `video_adapt=False`) and **official Meta `SAM 2.1`** (`facebook/sam2.1-hiera-base-plus`, single-click frame-0 prompt) across all **9 Looming sessions** (`20,436` frames) and **10 Predation sessions** (`5` mouse + `5` dunnart, `4,104` pre-capture frames):
 

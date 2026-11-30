@@ -135,7 +135,7 @@ All ten assay pipelines below were developed from the specifications archived in
     <tr>
       <td align="left" valign="top"><strong>8. Larval Zebrafish Rheotaxis</strong><br><a href="assays/zebrafish/zfish_rheotaxis/README.md">README</a> &middot; <a href="assays/zebrafish/zfish_rheotaxis/spec.md">spec</a> &middot; <a href="assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py">script</a></td>
       <td align="left" valign="top">Flow chamber (~29 mm wide, woven mesh, static &rarr; flow at 10 s); 500 fps overhead mono (0.0313 mm/px)</td>
-      <td align="left" valign="top">Auto wall &amp; mesh calibration; dual static/flow <code>p90</code> bg + meniscus removal; bilateral eye lock; 72-bin Global Heading Viterbi; wave-invariant 9-pt tail</td>
+      <td align="left" valign="top">Auto wall &amp; mesh calibration; motionless-fish bg repair &amp; mesh-jitter gating; soft-wall bilateral eye lock; boundary-masked 72-bin Heading Viterbi; wave-invariant 9-pt tail</td>
       <td align="left" valign="top">Head &amp; eyes (mm), heading vs. flow, 9-pt tail midline, tip bend, curvature, flow state</td>
     </tr>
     <tr>
@@ -286,6 +286,7 @@ Spec2Track/
 │   ├── eval_openfield.py                 # Multi-session open-field benchmark suite
 │   ├── eval_hbox.py                      # Multi-session H-Box foraging benchmark suite
 │   ├── eval_pupil.py                     # Multi-session head-fixed pupil benchmark suite
+│   ├── eval_rheotaxis.py                 # Multi-session 500 fps larval zebrafish rheotaxis benchmark suite
 │   ├── eval_physical_plausibility.py     # Cross-assay out-of-arena & teleportation audit
 │   ├── run_superanimal_benchmark.py      # Zero-shot DLC SuperAnimal-TopViewMouse runner
 │   ├── run_sam2_benchmark.py             # Official Meta SAM 2.1 prompt & propagation runner

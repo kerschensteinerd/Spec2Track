@@ -1,4 +1,4 @@
-# Spec2Track Assay Prompt Template (v2)
+# Spec2Track Assay Prompt Template
 
 Copy the template below into `assays/<species>/<your_assay>/spec.md`, fill in the `[bracketed]` domain fields, and pair it with [`spec2track_development_protocol.md`](spec2track_development_protocol.md). The fixed development protocol already enforces inspect-first frame checks, CPU-only runtime, `_cal_overlay.png`/`_spotcheck.png`/`_trace_qc.png` self-QC, `--from-csv`/CLI flags, and the lazy-imported `tkinter` GUI—so `spec.md` stays short and strictly assay-specific.
 
