@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "Spec2Track: Compiling natural-language assay specifications into frozen, CPU-only behavioral trackers across species"
+message: "If you use Spec2Track in your research, please cite this repository and associated manuscript."
+type: software
+authors:
+  - family-names: Kerschensteiner
+    given-names: Daniel
+    email: kerschensteinerd@wustl.edu
+    affiliation: Washington University in St. Louis
+repository-code: https://github.com/kerschensteinerd/Spec2Track
+url: https://github.com/kerschensteinerd/Spec2Track
+license: MIT
+keywords:
+  - behavioral tracking
+  - computer vision
+  - neuroscience
+  - zebrafish
+  - mouse behavior
+  - reproducibility

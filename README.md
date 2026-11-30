@@ -2,7 +2,7 @@
 
 **From structured assay specifications to frozen, standalone behavioral trackers.**
 
-[Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md)
+[Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md) · [License (MIT)](LICENSE) · [Citation](CITATION.cff)
 
 ---
 
@@ -249,6 +249,8 @@ python assays/mice/pole_descent/track_pole_descent.py path/to/video.mp4 --calibr
 ```text
 Spec2Track/
 ├── README.md
+├── LICENSE                               # MIT open-source license
+├── CITATION.cff                          # Citation metadata
 ├── requirements.txt                      # Minimal 6-package CPU runtime dependencies
 ├── docs/
 │   ├── architecture.md                   # Motivation, 2-phase design, & CV building blocks
@@ -287,7 +289,10 @@ Spec2Track/
 │   ├── eval_hbox.py                      # Multi-session H-Box foraging benchmark suite
 │   ├── eval_pupil.py                     # Multi-session head-fixed pupil benchmark suite
 │   ├── eval_rheotaxis.py                 # Multi-session 500 fps larval zebrafish rheotaxis benchmark suite
+│   ├── eval_zfish_okr.py                 # Adult (SLEAP) & larval (DLC) zebrafish OKR + Example1 rescue suite
+│   ├── eval_pole_descent.py              # Multi-session 3D pole descent calibration & continuity audit
 │   ├── eval_physical_plausibility.py     # Cross-assay out-of-arena & teleportation audit
+│   ├── eval_throughput_determinism.py    # All-10-assay AST purity, CPU throughput & SHA-256 determinism suite
 │   ├── run_superanimal_benchmark.py      # Zero-shot DLC SuperAnimal-TopViewMouse runner
 │   ├── run_sam2_benchmark.py             # Official Meta SAM 2.1 prompt & propagation runner
 │   └── eval_foundation_models.py         # Unified 4-way benchmark (Spec2Track, DLC, SuperAnimal, SAM 2.1)

@@ -8,7 +8,7 @@ Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** o
 
 | Tier | Purpose | Tool | Outputs |
 |---|---|---|---|
-| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` / `eval_pupil.py` / `eval_rheotaxis.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
+| **Tier 1** | Full-recording Spec2Track vs. DLC/SLEAP concordance & valid-frame coverage | `eval_vs_dlc.py` / `eval_predation.py` / `eval_looming.py` / `eval_openfield.py` / `eval_hbox.py` / `eval_pupil.py` / `eval_rheotaxis.py` / `eval_zfish_okr.py` / `eval_pole_descent.py` | `tier1_summary.json`, `tier1_summary.csv`, `tier1_frame_comparison.csv`, `tier1_comparison_plot.png` |
 | **Tier 2** | Stratified raw unannotated frames for blinded dual-rater human scoring + inter-rater noise floor | `eval_vs_dlc.py --export-tier2` + `adjudicate_blinded.py --mode tier2` / `--score-tier2` | `tier2_human_frames/`, `tier2_blinded_manifest.csv`, `tier2_accuracy_summary.json` |
 | **Tier 3** | Blinded, identically styled `Method A` vs. `Method B` adjudication on large disagreements & one-sided dropouts | `eval_vs_dlc.py --export-tier3` + `adjudicate_blinded.py` / `--summarize` | `tier3_ab_pairs/`, `tier3_adjudication_bar.png`, `tier3_unblinded_summary.json` (Wilson CIs + binomial test) |
 
@@ -220,7 +220,37 @@ python Spec2Track/benchmark/eval_rheotaxis.py --rheotaxis-dir zfish_rheotaxis
 
 ---
 
-## 9. Cross-Assay Physical & Contextual Plausibility Audit (`eval_physical_plausibility.py`)
+## 9. Multi-Session Adult & Larval Zebrafish OKR Suite (`eval_zfish_okr.py`)
+
+Evaluates all 6 OKR recordings (`zfish_adult/Example1–3` vs. SLEAP `.analysis.csv`; `zfish_larva/Example1–3` vs. DLC), quantifying angular concordance (`left_eye_angle_deg`, `right_eye_angle_deg`, `conjugate_eye_angle_deg`), IOD-normalized eye center error, sync-flash gating, downstream OKR slow-phase velocities/saccades, and `Example1` failure rescues (`0%` baseline coverage):
+
+```bash
+python Spec2Track/benchmark/eval_zfish_okr.py --workspace-dir .
+```
+
+---
+
+## 10. Multi-Session 3D Pole Descent Metric & Calibration Audit (`eval_pole_descent.py`)
+
+Audits all 6 recordings (`pole_descent_1..6`) using independent 2-plane 3D checkerboard reprojection (`cb_rmse_px` across `~685` corners/video), 3D bounding compliance, step continuity, `|angle_to_shallow_deg|` descent progression, and shallow quadrant selection:
+
+```bash
+python Spec2Track/benchmark/eval_pole_descent.py --pole-dir pole_descent
+```
+
+---
+
+## 11. All-10-Assay Single-Core CPU Throughput & SHA-256 Determinism (`eval_throughput_determinism.py`)
+
+Audits static AST purity (0 AI/network imports, 0 RNG calls) and runs every frozen tracker twice sequentially offline on CPU (`--workers 1 --no-video --no-gui`) to verify identical byte-for-byte CSV `SHA-256` hashes, `0.0` numeric difference, and processed fps vs. real-time speedups:
+
+```bash
+python Spec2Track/benchmark/eval_throughput_determinism.py --workspace-dir .
+```
+
+---
+
+## 12. Cross-Assay Physical & Contextual Plausibility Audit (`eval_physical_plausibility.py`)
 
 Quantifies physically/contextually impossible predictions across H-Box, Open Field, Looming, and Predation (out-of-arena localization, non-stutter 1-frame teleportation, H-Box `not_present` pre-intro phantoms, and DLC's dropout-vs.-violation trade-off across likelihood thresholds `L ∈ [0.0, 0.95]`):
 
@@ -230,7 +260,7 @@ python Spec2Track/benchmark/eval_physical_plausibility.py --workspace-dir .
 
 ---
 
-## 10. Zero-Shot Foundation-Model Benchmark (`SuperAnimal-TopViewMouse` & `SAM 2.1`)
+## 13. Zero-Shot Foundation-Model Benchmark (`SuperAnimal-TopViewMouse` & `SAM 2.1`)
 
 Reusable three-script pipeline comparing frozen **Spec2Track** and **Custom DLC** against zero-shot **DeepLabCut `SuperAnimal-TopViewMouse`** (`hrnet_w32` + `fasterrcnn_resnet50_fpn_v2`, `video_adapt=False`) and **official Meta `SAM 2.1`** (`facebook/sam2.1-hiera-base-plus`, single-click frame-0 prompt) across all **9 Looming sessions** (`20,436` frames) and **10 Predation sessions** (`5` mouse + `5` dunnart, `4,104` pre-capture frames):
 
