@@ -111,6 +111,7 @@ class ChamberCalibration:
         mesh_y_bot: int,
         flow_onset_frame: int,
         meniscus_end_frame: int,
+        flow_mesh_jitter: Optional[np.ndarray] = None,
     ) -> None:
         self.width = width
         self.height = height
@@ -128,6 +129,9 @@ class ChamberCalibration:
         self.mesh_y_bot = mesh_y_bot
         self.flow_onset_frame = flow_onset_frame
         self.meniscus_end_frame = meniscus_end_frame
+        self.flow_mesh_jitter = (
+            flow_mesh_jitter if flow_mesh_jitter is not None else np.zeros((height, width), dtype=np.float32)
+        )
 
     @property
     def valid_y_top(self) -> int:
@@ -215,8 +219,28 @@ def _detect_chamber_bounds(
     return chamber_x_left, chamber_x_right, men_x_left, men_x_right, mesh_y_top, mesh_y_bot
 
 
+def _repair_stationary_fish_in_bg(bg_cur: np.ndarray, bg_other: np.ndarray) -> np.ndarray:
+    """Repair compact fish-sized dark depressions absorbed into bg_cur when parked for >50% of an epoch."""
+    diff = cv2.subtract(bg_other, bg_cur)
+    mask = (diff >= 12).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8))
+    n_lbl, lbl, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    out = bg_cur.copy()
+    k_dil = np.ones((9, 9), dtype=np.uint8)
+    for i in range(1, n_lbl):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        bw = int(stats[i, cv2.CC_STAT_WIDTH])
+        bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if 15 <= area <= 3500 and bw <= 160 and bh <= 160:
+            comp = lbl == i
+            if int(bg_cur[comp].min()) <= 36 and int(diff[comp].max()) >= 16:
+                comp_u8 = cv2.dilate(comp.astype(np.uint8), k_dil)
+                out = np.where(comp_u8 > 0, np.maximum(out, bg_other), out)
+    return out
+
+
 def calibrate_chamber_and_backgrounds(video_path: Path, cache_dir: Path, save_overlay: bool = True) -> ChamberCalibration:
-    """Extract p90 static/flow backgrounds, auto-detect chamber walls/mesh, and save _cal_overlay.png."""
+    """Extract static/flow backgrounds, auto-detect chamber walls/mesh, and save _cal_overlay.png."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
@@ -239,10 +263,11 @@ def calibrate_chamber_and_backgrounds(video_path: Path, cache_dir: Path, save_ov
     men_end = min(n_frames - 1, int(round((FLOW_ONSET_S + 0.55) * fps)))
 
     stat_end = max(10, min(flow_onset - int(0.15 * fps), n_frames - 1))
-    flow_start = min(n_frames - 2, max(men_end, int(round((FLOW_ONSET_S + 0.90) * fps))))
+    # Start flow sampling after post-onset net recoil pulse (~1.4 s) for steady-state background & jitter map
+    flow_start = min(n_frames - 2, max(men_end, int(round((FLOW_ONSET_S + 1.40) * fps))))
 
-    stat_idx = np.linspace(0, stat_end, 28, dtype=int)
-    flow_idx = np.linspace(flow_start, n_frames - 1, 28, dtype=int)
+    stat_idx = np.linspace(0, stat_end, 32, dtype=int)
+    flow_idx = np.linspace(flow_start, n_frames - 1, 36, dtype=int)
 
     stat_frames: List[np.ndarray] = []
     for fi in stat_idx:
@@ -264,11 +289,27 @@ def calibrate_chamber_and_backgrounds(video_path: Path, cache_dir: Path, save_ov
     if not flow_frames:
         flow_frames = stat_frames
 
-    bg_static = np.percentile(np.stack(stat_frames, axis=0), 90, axis=0).astype(np.uint8)
-    bg_flow = np.percentile(np.stack(flow_frames, axis=0), 90, axis=0).astype(np.uint8)
+    stat_stack = np.stack(stat_frames, axis=0)
+    flow_stack = np.stack(flow_frames, axis=0)
+    bg_static_raw = np.percentile(stat_stack, 85, axis=0).astype(np.uint8)
+    bg_flow_p85 = np.percentile(flow_stack, 85, axis=0).astype(np.uint8)
+    bg_flow_p50 = np.percentile(flow_stack, 50, axis=0).astype(np.uint8)
+    flow_p90 = np.percentile(flow_stack, 90, axis=0).astype(np.float32)
+    flow_p10 = np.percentile(flow_stack, 10, axis=0).astype(np.float32)
+
+    xl, xr, ml, mr, yt, yb = _detect_chamber_bounds(bg_static_raw, bg_flow_p85)
+
+    # Use median (p50) flow background on top/bottom fluttering woven-mesh strips so bright mesh envelope
+    # does not create false dark residuals, and p85 inside the clean open chamber interior.
+    ys_col = np.arange(height, dtype=np.int32)[:, None]
+    mesh_band = (ys_col < (yt + 15)) | (ys_col > (yb - 15))
+    bg_flow_base = np.where(mesh_band, bg_flow_p50, bg_flow_p85)
+
+    bg_flow = _repair_stationary_fish_in_bg(bg_flow_base, bg_static_raw)
+    bg_static = _repair_stationary_fish_in_bg(bg_static_raw, bg_flow)
     bg_min = np.minimum(bg_static, bg_flow)
 
-    xl, xr, ml, mr, yt, yb = _detect_chamber_bounds(bg_static, bg_flow)
+    flow_mesh_jitter = np.where(mesh_band, np.maximum(0.0, flow_p90 - flow_p10), 0.0).astype(np.float32)
 
     calib = ChamberCalibration(
         width=width,
@@ -287,6 +328,7 @@ def calibrate_chamber_and_backgrounds(video_path: Path, cache_dir: Path, save_ov
         mesh_y_bot=yb,
         flow_onset_frame=flow_onset,
         meniscus_end_frame=men_end,
+        flow_mesh_jitter=flow_mesh_jitter,
     )
 
     if save_overlay:
@@ -566,7 +608,7 @@ def _score_head_patch(
                 # Beyond nominal wall: accept only crisp, pitch-black real eye pairs (reject fainter mirror reflections)
                 if max(g1, g2) > 42.0 or min(g1, g2) > 32.0:
                     continue
-                if fg_patch is not None and min(fg1, fg2) < 35.0:
+                if fg_patch is not None and (min(fg1, fg2) < 22.0 or max(fg1, fg2) < 32.0):
                     continue
             wall_out_pen = (2.5 * d_out + 0.12 * (d_out ** 2)) if d_out > 0.0 else 0.0
             refl_pen = 1.8 * max(0.0, max(g1, g2) - 42.0) if wall_dist < 38.0 else 0.0
@@ -640,8 +682,11 @@ def pass1_coarse_head_viterbi(video_path: Path, calib: ChamberCalibration) -> Tu
     m = len(kf_idx)
 
     xl, xr = calib.chamber_x_left, calib.chamber_x_right
+    xl_ext = max(4, xl - SOFT_WALL_MARGIN_PX)
+    xr_ext = min(calib.width - 5, xr + SOFT_WALL_MARGIN_PX)
     yt, yb = calib.valid_y_top, calib.valid_y_bot
-    roi_w = xr - xl + 1
+    roi_w = xr_ext - xl_ext + 1
+    jitter_roi = calib.flow_mesh_jitter[yt : yb + 1, xl_ext : xr_ext + 1]
 
     cand_x = np.full((m, TOP_K_HEAD), np.nan, dtype=np.float64)
     cand_y = np.full((m, TOP_K_HEAD), np.nan, dtype=np.float64)
@@ -653,11 +698,17 @@ def pass1_coarse_head_viterbi(video_path: Path, calib: ChamberCalibration) -> Tu
         ok, fr = cap.read()
         if not ok or fr is None:
             continue
-        g_roi = crop_to_gray(fr, yt, yb + 1, xl, xr + 1, calib.is_mono)
-        bg_roi = calib.select_bg_patch(int(fi), yt, yb + 1, xl, xr + 1)
+        g_roi = crop_to_gray(fr, yt, yb + 1, xl_ext, xr_ext + 1, calib.is_mono)
+        bg_roi = calib.select_bg_patch(int(fi), yt, yb + 1, xl_ext, xr_ext + 1)
 
-        diff = cv2.subtract(bg_roi, g_roi)
-        diff_clean = _suppress_vertical_meniscus(diff, xl, calib.men_x_left, calib.men_x_right)
+        if int(fi) >= calib.flow_onset_frame:
+            diff, _ = _net_aligned_diff(bg_roi, g_roi, yt, calib, int(fi), (-1000.0, -1000.0))
+        else:
+            diff = cv2.subtract(bg_roi, g_roi)
+        diff_clean = _suppress_vertical_meniscus(diff, xl_ext, calib.men_x_left, calib.men_x_right)
+        if int(fi) >= calib.flow_onset_frame and np.any(jitter_roi > 12.0):
+            j_thr = np.where(g_roi <= 28, 0.72 * jitter_roi, 1.10 * jitter_roi)
+            diff_clean = np.where((jitter_roi > 12.0) & (diff_clean.astype(np.float32) < j_thr), 0, diff_clean).astype(np.uint8)
         bh = cv2.morphologyEx(g_roi, cv2.MORPH_BLACKHAT, K_BLACKHAT)
         # Gate black-hat by local foreground subtraction so static mesh knots & dust never score high
         fg_gate = cv2.dilate(diff_clean, K_BLACKHAT)
@@ -683,7 +734,7 @@ def pass1_coarse_head_viterbi(video_path: Path, calib: ChamberCalibration) -> Tu
             px_r = int(xs_p[idx_p])
             py_r = int(ys_p[idx_p])
             # Reject peaks with negligible background-subtracted change (stationary specs/mesh)
-            if float(diff[max(0, py_r - 12) : min(diff.shape[0], py_r + 13), max(0, px_r - 12) : min(diff.shape[1], px_r + 13)].max()) < 22.0:
+            if float(diff_clean[max(0, py_r - 12) : min(diff_clean.shape[0], py_r + 13), max(0, px_r - 12) : min(diff_clean.shape[1], px_r + 13)].max()) < 22.0:
                 continue
             # Extract local 72x72 patch to check bilateral eye-pair + trunk signature
             px0 = max(0, px_r - 36)
@@ -692,6 +743,7 @@ def pass1_coarse_head_viterbi(video_path: Path, calib: ChamberCalibration) -> Tu
             py1 = min(yb - yt + 1, py_r + 37)
             em_p = eye_map_full[py0:py1, px0:px1]
             gp_p = g_roi[py0:py1, px0:px1]
+            fg_p = diff_clean[py0:py1, px0:px1]
             sc, h_xy, _, _, _, used_pair = _score_head_patch(
                 em_p,
                 gp_p,
@@ -700,11 +752,12 @@ def pass1_coarse_head_viterbi(video_path: Path, calib: ChamberCalibration) -> Tu
                 search_r=22,
                 valid_x_lo=0,
                 valid_x_hi=px1 - px0 - 1,
-                soft_x_lo=float(-px0),
-                soft_x_hi=float(roi_w - 1 - px0),
+                fg_patch=fg_p,
+                soft_x_lo=float((xl - xl_ext) - px0),
+                soft_x_hi=float((xr - xl_ext) - px0),
             )
             if sc > 18.0:
-                abs_hx = float(xl + px0 + h_xy[0])
+                abs_hx = float(xl_ext + px0 + h_xy[0])
                 abs_hy = float(yt + py0 + h_xy[1])
                 pair_bonus = 18.0 if used_pair else 0.0
                 # Soft wall-margin regularization against residual meniscus
@@ -1098,6 +1151,17 @@ def _resample_polyline(px: np.ndarray, py: np.ndarray, n_out: int, target_len: O
     return rx, ry
 
 
+def _eye_pair_gray_extrema(gray_patch: np.ndarray, pt_a: Tuple[float, float], pt_b: Tuple[float, float]) -> Tuple[float, float]:
+    """Return (min_eye_gray, max_eye_gray) over 3x3 patches around both eye candidates."""
+    ph, pw = gray_patch.shape[:2]
+    vals = []
+    for x, y in (pt_a, pt_b):
+        xi = int(np.clip(round(float(x)), 0, pw - 1))
+        yi = int(np.clip(round(float(y)), 0, ph - 1))
+        vals.append(float(gray_patch[max(0, yi - 1) : min(ph, yi + 2), max(0, xi - 1) : min(pw, xi + 2)].min()))
+    return min(vals), max(vals)
+
+
 def _recover_head_in_chamber(
     frame: np.ndarray,
     frame_idx: int,
@@ -1107,11 +1171,20 @@ def _recover_head_in_chamber(
 ) -> Optional[Tuple[float, float, float, float, float, float, bool]]:
     """Full-chamber recovery scan used only if sequential head lock is lost > 25 frames."""
     xl, xr = calib.chamber_x_left, calib.chamber_x_right
+    xl_ext = max(4, xl - SOFT_WALL_MARGIN_PX)
+    xr_ext = min(calib.width - 5, xr + SOFT_WALL_MARGIN_PX)
     yt, yb = calib.valid_y_top, calib.valid_y_bot
-    g_roi = crop_to_gray(frame, yt, yb + 1, xl, xr + 1, calib.is_mono)
-    bg_roi = calib.select_bg_patch(frame_idx, yt, yb + 1, xl, xr + 1)
-    diff = cv2.subtract(bg_roi, g_roi)
-    diff_clean = _suppress_vertical_meniscus(diff, xl, calib.men_x_left, calib.men_x_right)
+    g_roi = crop_to_gray(frame, yt, yb + 1, xl_ext, xr_ext + 1, calib.is_mono)
+    bg_roi = calib.select_bg_patch(frame_idx, yt, yb + 1, xl_ext, xr_ext + 1)
+    if frame_idx >= calib.flow_onset_frame:
+        diff, _ = _net_aligned_diff(bg_roi, g_roi, yt, calib, frame_idx, (-1000.0, -1000.0))
+    else:
+        diff = cv2.subtract(bg_roi, g_roi)
+    diff_clean = _suppress_vertical_meniscus(diff, xl_ext, calib.men_x_left, calib.men_x_right)
+    jitter_roi = calib.flow_mesh_jitter[yt : yb + 1, xl_ext : xr_ext + 1]
+    if frame_idx >= calib.flow_onset_frame and np.any(jitter_roi > 12.0):
+        j_thr = np.where(g_roi <= 28, 0.72 * jitter_roi, 1.10 * jitter_roi)
+        diff_clean = np.where((jitter_roi > 12.0) & (diff_clean.astype(np.float32) < j_thr), 0, diff_clean).astype(np.uint8)
     bh = cv2.morphologyEx(g_roi, cv2.MORPH_BLACKHAT, K_BLACKHAT)
     fg_gate = cv2.dilate(diff_clean, K_BLACKHAT)
     bh_fg = np.minimum(bh, cv2.addWeighted(fg_gate, 1.4, np.zeros_like(fg_gate), 0.0, 10.0))
@@ -1125,12 +1198,12 @@ def _recover_head_in_chamber(
         return None
     order = np.argsort(resp[ys_p, xs_p])[::-1][:10]
     eye_map_full = cv2.GaussianBlur(cv2.addWeighted(diff_clean, 0.65, bh_fg, 0.55, 0.0).astype(np.float32), (0, 0), sigmaX=1.4)
-    roi_w = xr - xl + 1
+    roi_w = xr_ext - xl_ext + 1
     best_tot = -1e9
     best_out: Optional[Tuple[float, float, float, float, float, float, bool]] = None
     for idx_p in order:
         px_r, py_r = int(xs_p[idx_p]), int(ys_p[idx_p])
-        if float(diff[max(0, py_r - 12) : min(diff.shape[0], py_r + 13), max(0, px_r - 12) : min(diff.shape[1], px_r + 13)].max()) < 22.0:
+        if float(diff_clean[max(0, py_r - 12) : min(diff_clean.shape[0], py_r + 13), max(0, px_r - 12) : min(diff_clean.shape[1], px_r + 13)].max()) < 22.0:
             continue
         px0, px1 = max(0, px_r - 36), min(roi_w, px_r + 37)
         py0, py1 = max(0, py_r - 36), min(yb - yt + 1, py_r + 37)
@@ -1144,13 +1217,19 @@ def _recover_head_in_chamber(
             valid_x_hi=px1 - px0 - 1,
             target_eye_sep=target_eye_sep,
             strict_eye_sep=True,
+            fg_patch=diff_clean[py0:py1, px0:px1],
+            soft_x_lo=float((xl - xl_ext) - px0),
+            soft_x_hi=float((xr - xl_ext) - px0),
         )
         if sc > 22.0 and used_pair:
-            ax, ay = float(xl + px0 + h_xy[0]), float(yt + py0 + h_xy[1])
+            g_min_e, g_max_e = _eye_pair_gray_extrema(g_roi[py0:py1, px0:px1], ea_xy, eb_xy)
+            if g_min_e > 36.0 or g_max_e > 44.0:
+                continue
+            ax, ay = float(xl_ext + px0 + h_xy[0]), float(yt + py0 + h_xy[1])
             d_pen = 0.08 * math.hypot(ax - last_xy[0], ay - last_xy[1]) if last_xy is not None else 0.0
             if sc - d_pen > best_tot:
                 best_tot = sc - d_pen
-                best_out = (ax, ay, float(xl + px0 + ea_xy[0]), float(yt + py0 + ea_xy[1]), float(xl + px0 + eb_xy[0]), float(yt + py0 + eb_xy[1]), hdg)
+                best_out = (ax, ay, float(xl_ext + px0 + ea_xy[0]), float(yt + py0 + ea_xy[1]), float(xl_ext + px0 + eb_xy[0]), float(yt + py0 + eb_xy[1]), hdg)
     return best_out
 
 
@@ -1481,6 +1560,7 @@ def pass2_fine_track(
         pxy: Optional[Tuple[float, float]],
         phdg: Optional[float],
         allow_soft_wall: bool = False,
+        suppress_mesh_jitter: bool = False,
     ) -> Tuple[float, int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Tuple[float, float], Tuple[float, float], Tuple[float, float], float, bool]:
         x0 = max(0, int(round(px)) - ROI_HALF_PX)
         x1 = min(w, int(round(px)) + ROI_HALF_PX)
@@ -1490,6 +1570,11 @@ def pass2_fine_track(
         bg_roi = calib.select_bg_patch(t, y0, y1, x0, x1)
         diff, bg_aligned = _net_aligned_diff(bg_roi, g_roi, y0, calib, t, (px - x0, py - y0))
         diff_clean = _suppress_vertical_meniscus(diff, x0, calib.men_x_left, calib.men_x_right)
+        if suppress_mesh_jitter and t >= calib.flow_onset_frame:
+            j_p = calib.flow_mesh_jitter[y0:y1, x0:x1]
+            if np.any(j_p > 12.0):
+                j_thr = np.where(g_roi <= 28, 0.72 * j_p, 1.10 * j_p)
+                diff_clean = np.where((j_p > 12.0) & (diff_clean.astype(np.float32) < j_thr), 0, diff_clean).astype(np.uint8)
         bh = cv2.morphologyEx(g_roi, cv2.MORPH_BLACKHAT, K_BLACKHAT)
         fg_gate = cv2.dilate(diff_clean, np.ones((5, 5), dtype=np.uint8))
         bh_fg = np.minimum(bh, np.clip(fg_gate.astype(np.float32) * 1.6 + 6.0, 0.0, 255.0).astype(np.uint8))
@@ -1515,7 +1600,7 @@ def pass2_fine_track(
             target_eye_sep=target_eye_sep,
             anchor_xy=None,
             strict_eye_sep=(len(eye_sep_buf) >= 25),
-            fg_patch=diff,
+            fg_patch=(diff_clean if suppress_mesh_jitter else diff),
             soft_x_lo=sx_lo,
             soft_x_hi=sx_hi,
         )
@@ -1528,7 +1613,8 @@ def pass2_fine_track(
             break
 
         gx, gy = float(guide_x[t]), float(guide_y[t])
-        locked = (prev_hx is not None) and (frames_since_vis <= 12)
+        max_lock_miss = 24 if math.hypot(prev_vx, prev_vy) < 3.0 else 12
+        locked = (prev_hx is not None) and (frames_since_vis <= max_lock_miss)
         if locked:
             pred_x = float(np.clip(prev_hx + 0.65 * prev_vx, calib.chamber_x_left - SOFT_WALL_MARGIN_PX + 2, calib.chamber_x_right + SOFT_WALL_MARGIN_PX - 2))
             pred_y = float(np.clip(prev_hy + 0.65 * prev_vy, 4.0, h - 5.0))
@@ -1543,11 +1629,11 @@ def pass2_fine_track(
                     sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = res_w
             min_sc = 12.0
         else:
-            # Priority 2 recovery: check both last known position (including boundary re-entry) and Pass 1 guide
-            best_res = _eval_center(frame, t, gx, gy, SEARCH_RAD_PX + 22, None, None)
+            # Priority 2 recovery: preserve soft-wall margin around last known corner/wall position and guard Pass 1 guide against mesh flutter
+            best_res = _eval_center(frame, t, gx, gy, SEARCH_RAD_PX + 22, None, None, allow_soft_wall=True, suppress_mesh_jitter=True)
             if prev_hx is not None:
-                res_p = _eval_center(frame, t, prev_hx, prev_hy, 60, (prev_hx, prev_hy), prev_hdg)
-                if res_p[13] and res_p[0] > 35.0 and res_p[0] > best_res[0] + (0.0 if (prev_hy >= h - 40 or prev_hy <= 40) else 6.0):
+                res_p = _eval_center(frame, t, prev_hx, prev_hy, 60, (prev_hx, prev_hy), prev_hdg, allow_soft_wall=True)
+                if res_p[0] > 28.0 and (res_p[13] or res_p[0] > best_res[0] - 10.0):
                     best_res = res_p
             sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = best_res
             min_sc = 18.0
@@ -1574,21 +1660,55 @@ def pass2_fine_track(
             max_lock_step = min(60.0, (44.0 if (used_pair and sc >= 200.0) else 34.0) + 12.0 * frames_since_vis)
             if accepted and locked and math.hypot(hx_abs - prev_hx, hy_abs - prev_hy) > max_lock_step:
                 accepted = False
+            if accepted and (not locked) and prev_hx is not None:
+                d_rec = math.hypot(hx_abs - prev_hx, hy_abs - prev_hy)
+                if d_rec > 110.0:
+                    on_mesh_strip = (hy_abs < calib.mesh_y_top + 15) or (hy_abs > calib.mesh_y_bot - 15)
+                    eye_g_max = max(
+                        float(g_roi[int(np.clip(round(ea_p[1]), 0, g_roi.shape[0] - 1)), int(np.clip(round(ea_p[0]), 0, g_roi.shape[1] - 1))]),
+                        float(g_roi[int(np.clip(round(eb_p[1]), 0, g_roi.shape[0] - 1)), int(np.clip(round(eb_p[0]), 0, g_roi.shape[1] - 1))]),
+                    )
+                    if on_mesh_strip and ((not used_pair) or eye_g_max > 28.0 or sc <= 170.0):
+                        accepted = False
+                    elif (not used_pair) or sc <= 130.0:
+                        accepted = False
 
         if (not accepted) and (not locked) and frames_since_vis >= 25 and (frames_since_vis % 5 == 0):
             rec = _recover_head_in_chamber(frame, t, calib, target_eye_sep, (prev_hx, prev_hy) if prev_hx is not None else None)
             if rec is not None:
                 rx_rec, ry_rec, _, _, _, _, _ = rec
-                res_r = _eval_center(frame, t, rx_rec, ry_rec, SEARCH_RAD_PX + 4, None, None)
+                res_r = _eval_center(frame, t, rx_rec, ry_rec, SEARCH_RAD_PX + 4, None, None, allow_soft_wall=True, suppress_mesh_jitter=True)
                 sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = res_r
                 near_men = (abs(rx_rec - calib.men_x_left) <= 28.0) or (abs(rx_rec - calib.men_x_right) <= 28.0)
-                rec_min_sc = 140.0 if near_men else 95.0
-                if sc > rec_min_sc and used_pair:
+                far_boundary_jump = (
+                    prev_hx is not None
+                    and ((prev_hy <= 24.0) or (prev_hy >= h - 24.0))
+                    and math.hypot((x0 + h_p[0]) - prev_hx, (y0 + h_p[1]) - prev_hy) > 150.0
+                )
+                rec_min_sc = max(150.0 if far_boundary_jump else 95.0, 140.0 if near_men else 95.0)
+                g_min_r, g_max_r = _eye_pair_gray_extrema(g_roi, ea_p, eb_p)
+                if sc > rec_min_sc and used_pair and g_min_r <= 36.0 and g_max_r <= 44.0:
                     hx_abs, hy_abs = x0 + h_p[0], y0 + h_p[1]
                     ea_x, ea_y = x0 + ea_p[0], y0 + ea_p[1]
                     eb_x, eb_y = x0 + eb_p[0], y0 + eb_p[1]
                     if 6.0 <= hy_abs <= h - 7.0:
                         accepted = True
+
+        # Escape mesh deadlock if currently stuck on top/bottom mesh edge while Pass 1 shows a strong crisp larva in open interior
+        if (
+            accepted
+            and locked
+            and (hy_abs < calib.mesh_y_top + 14 or hy_abs > calib.mesh_y_bot - 14)
+            and (t % 20 == 0)
+            and (calib.mesh_y_top + 25 < gy < calib.mesh_y_bot - 25)
+            and math.hypot(gx - hx_abs, gy - hy_abs) > 120.0
+        ):
+            res_g = _eval_center(frame, t, gx, gy, SEARCH_RAD_PX + 10, None, None, allow_soft_wall=True, suppress_mesh_jitter=True)
+            if res_g[13] and res_g[0] > max(165.0, sc + 75.0):
+                sc, x0, x1, y0, y1, g_roi, bg_aligned, diff, diff_clean, h_p, ea_p, eb_p, hdg, used_pair = res_g
+                hx_abs, hy_abs = x0 + h_p[0], y0 + h_p[1]
+                ea_x, ea_y = x0 + ea_p[0], y0 + ea_p[1]
+                eb_x, eb_y = x0 + eb_p[0], y0 + eb_p[1]
 
         if accepted:
             head_vis[t] = True
