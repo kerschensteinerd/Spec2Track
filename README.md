@@ -14,11 +14,11 @@
 
 ## Motivation
 
-Quantitative behavioral analysis mirrors a broader shift across scientific AI—from narrow, task-specific CNN **specialists** toward context-aware multimodal **generalists**—yet existing tracking tools still force labs into an awkward trade-off:
+Quantitative behavioral analysis mirrors a broader shift across scientific AI—from narrow, task-specific CNN **specialists** toward context-aware multimodal **generalists**—yet existing tracking tools still force labs into a trade-off:
 
 - **Supervised pose-estimation pipelines (visual specialists)** (e.g., DeepLabCut, SLEAP) achieve high accuracy once trained, but require manual landmark annotation, GPU training/inference, and careful retraining whenever camera angles, arenas, or illumination conditions shift. More fundamentally, narrow CNN keypoint detectors operate on local pixel appearance and **cannot absorb natural-language experimental knowledge**—they have no contextual understanding of the behavioral task design, arena geometry, optics, or physical constraints (e.g., 3D wall height, mirror reflections, transparent corneas, or stimulus sync flashes).
 - **Runtime foundation-model or AI-agent pipelines (runtime generalists)** (e.g., SuperAnimal, SAM2-based trackers, online VLM video agents) reduce per-assay labeling and bring broader visual-semantic flexibility, but running a large model frame-by-frame introduces heavy GPU requirements, latency across high-framerate or multi-hour recordings, domain-shift or occlusion dropouts, and practical cross-investigator reproducibility hazards—per-video click/box prompt sensitivity in interactive ViT segmenters, cross-GPU/precision/SDPA kernel drift, CUDA stack bit-rot, and sampling/version non-determinism in online VLM agents.
-- **Hand-coded classical CV scripts** are fast, transparent, and cheap to run on any CPU, but are time-consuming for biologists to write and debug from scratch—especially when handling wide-angle lens distortion, wall reflections, and occlusions.
+- **Hand-coded classical CV scripts** are fast, transparent, and cheap to run on any CPU, but are time-consuming for humans to write and debug from scratch—especially when handling wide-angle lens distortion, wall reflections, and occlusions.
 
 **Spec2Track resolves this trade-off with a generalist-at-synthesis, frozen-specialist-at-runtime architecture:**
 
