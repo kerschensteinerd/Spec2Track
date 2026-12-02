@@ -6,7 +6,7 @@
 
 ---
 
-**Spec2Track** is a behavioral neuroscience methodology and script collection that pairs **multimodal LLM-assisted synthesis** during assay development with **deterministic, offline Python execution** during experimental deployment. Instead of annotating thousands of training frames or running heavy neural networks on every recording, a scientist specifies the arena geometry, optics, landmarks, distractors, and biological readouts—and freezes a readable, local-CPU OpenCV/NumPy/SciPy script that runs reproducibly across cohorts.
+**Spec2Track** is a two-step method and script collection for behavior tracking that pairs **multimodal LLM-assisted synthesis** during development with **deterministic, offline Python execution** during deployment. Instead of annotating hundreds of training frames or running heavy neural networks on every recording, a scientist specifies the behavioral task, arena geometry, optics, landmarks, distractors, and readouts—and freezes a readable, local-CPU OpenCV/NumPy/SciPy script that runs reproducibly across cohorts.
 
 ![Spec2Track Two-Phase Architecture](docs/images/architecture_overview.png)
 
