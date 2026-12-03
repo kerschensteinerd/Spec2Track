@@ -26,6 +26,8 @@ Select **1–4 development recordings** (or short representative clips alongside
    - **Anatomical cues & coordinate conventions:** Critical optical appearance cues, exact physical dimensions (cm or mm) or anatomical ruler (`IOD`), origin `(0, 0)`, `0°`/`+CCW`, and left/right handedness.
    - **Explicit distractors ("do NOT track") & state machine:** Reflections, specular glare, corneal IR glints, rolling-shutter flashes, meniscus stripes, plus a crisp `NaN`-vs.-inferred `tracking_state` table.
 
+*Tip:* **Describe the experiment, not the algorithm.** You do not need to know computer vision or prescribe specific OpenCV/SciPy functions or step-by-step tracking recipes—focus on giving clear physical geometry, optical appearance cues, distractors, and `NaN`/occlusion rules so the agent can choose an appropriate mathematical solver.
+
 ---
 
 ## Step 3: Run Agentic Synthesis & Automated Self-QC

@@ -12,6 +12,12 @@ In **Spec2Track**, prompt engineering uses a clean **two-layer architecture**:
    6. **Edge-case state machine** (`NaN` vs. inferred/partial coordinate policy)
    7. **Assay-specific outputs & acceptance tolerances** (domain CSV columns, layout/stride, QC targets)
 
+## Design Philosophy: Specify Physics, Not Algorithms
+
+The seven-section assay template mirrors the recurring classical computer-vision subproblems of video-based behavioral tracking—particularly single-animal behavior, and extending modularly to two-animal interactions such as predation (where predator masking feeds smaller prey tracking). Rather than asking biologists to write image-processing code, each section elicits the **domain reality** needed to constrain one stage of the pipeline: raw-input hygiene and cross-session rig variation (Sections 1–2), anatomical polarity and multi-target identity cues (Section 3), camera optics and world-coordinate conventions (Section 4), illumination regimes and optical distractors (Section 5), and `NaN`-vs.-inferred state transitions (Section 6), paired with downstream biological readouts and acceptance tolerances (Section 7).
+
+Crucially, **neither [`spec2track_assay_prompt.md`](spec2track_assay_prompt.md) nor [`spec2track_development_protocol.md`](spec2track_development_protocol.md) enforces specific computer-vision algorithms or step-by-step code recipes**. Prompts organize *which experimental constraints must hold* while leaving the MLLM free to choose appropriate Python (`OpenCV`/`NumPy`/`SciPy`) formulations. End-users do not need computer-vision expertise to fill out a `spec.md`, yet this separation makes synthesized trackers modular, inspectable, and grounded in physical principles rather than brittle pixel heuristics. See [**Architecture & Design**](../docs/architecture.md) for the underlying seven-stage pipeline breakdown.
+
 ## Using the Two-Layer Scaffold
 
 1. Copy [`spec2track_assay_prompt.md`](spec2track_assay_prompt.md) into a new species/assay folder (e.g., `assays/<species>/<your_assay>/spec.md`).
