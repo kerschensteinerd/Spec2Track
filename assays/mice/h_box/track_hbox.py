@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import math
 import os
 import queue
@@ -1973,6 +1974,272 @@ def verify_calibration_visual(cal: ArenaCalibration, cache_dir: str, ref_bg_path
     return out_path
 
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 1000) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:90], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:110], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    video_path: str,
+    tag: str,
+    v_out: str,
+    v_cache: str,
+    cal: Optional[ArenaCalibration],
+    ref_bg_path: Optional[str],
+    auto_align: bool,
+    inspect_spec: str,
+) -> str:
+    """Export sequential pipeline stage visualizations and <tag>_stages.json manifest."""
+    csv_path = os.path.join(v_out, f"{tag}_tracked.csv")
+    mp4_path = os.path.join(v_out, f"{tag}_tracked.mp4")
+    det_npz = os.path.join(v_cache, f"{tag}_detections.npz")
+    cal_overlay = os.path.join(v_cache, f"{tag}_cal_overlay.png")
+    spot_png = os.path.join(v_cache, f"{tag}_spotcheck.png")
+    bg_dark_p = os.path.join(v_cache, f"{tag}_bg_dark_p90.png")
+    bg_light_p = os.path.join(v_cache, f"{tag}_bg_light_p90.png")
+
+    if not os.path.exists(csv_path):
+        raise FileNotFoundError(f"Cannot export H-Box stages without CSV: {csv_path}")
+
+    df = pd.read_csv(csv_path)
+    n_csv = len(df)
+    x_arr = df["x_cm"].to_numpy(dtype=np.float64)
+    y_arr = df["y_cm"].to_numpy(dtype=np.float64)
+    light_arr = (df["visible_light"] == "ON").to_numpy()
+    zone_arr = df["zone"].astype(str).to_numpy()
+    state_arr = df["tracking_state"].astype(str).to_numpy()
+
+    bg_dark = cv2.imread(bg_dark_p, cv2.IMREAD_GRAYSCALE)
+    bg_light = cv2.imread(bg_light_p, cv2.IMREAD_GRAYSCALE)
+    if bg_dark is None and bg_light is None:
+        bg_dark, bg_light, _, _ = build_p90_backgrounds(video_path, tag, v_cache)
+    if bg_dark is None:
+        bg_dark = bg_light.copy()
+    if bg_light is None:
+        bg_light = bg_dark.copy()
+
+    if cal is None:
+        shift_x, shift_y = 0.0, 0.0
+        if auto_align and ref_bg_path and os.path.exists(ref_bg_path):
+            ref_img = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
+            if ref_img is not None and ref_img.shape == (FRAME_H, FRAME_W):
+                dx, dy, resp = estimate_camera_shift(bg_dark.astype(np.float32), ref_img)
+                if resp >= 0.15 and abs(dx) <= 45.0 and abs(dy) <= 45.0 and math.hypot(dx, dy) >= 0.75:
+                    shift_x, shift_y = dx, dy
+        cal = calibrate_camera(shift_x=shift_x, shift_y=shift_y)
+
+    if not os.path.exists(cal_overlay):
+        save_calibration_overlay(bg_dark.astype(np.float32), cal, cal_overlay, title=tag)
+
+    det_data = np.load(det_npz) if os.path.exists(det_npz) else None
+    det_cand_count = det_data["cand_count"].astype(np.int32) if det_data is not None else None
+    det_cand_xy = det_data["cand_xy"].astype(np.float64) if det_data is not None else None
+    det_cand_area = det_data["cand_area"].astype(np.float64) if det_data is not None else None
+
+    auto_cands: List[int] = []
+    valid = state_arr != "not_present"
+    vis_idx = np.where(state_arr == "visible")[0]
+    occ_idx = np.where(state_arr == "occluded")[0]
+    if len(occ_idx) > 0:
+        auto_cands.append(int(occ_idx[len(occ_idx) // 2]))
+    for lval in (False, True):
+        for zname in ("refuge", "corridor", "feeding_zone"):
+            hits = np.where((light_arr == lval) & (zone_arr == zname) & valid)[0]
+            if len(hits) > 0:
+                auto_cands.append(int(hits[len(hits) // 2]))
+    step_cm = np.hypot(np.diff(x_arr, prepend=x_arr[0]), np.diff(y_arr, prepend=y_arr[0]))
+    step_cm[~valid] = -1.0
+    if float(step_cm.max()) > 0:
+        auto_cands.append(int(np.argmax(step_cm)))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n_csv, auto_cands, default_count=8)
+
+    st_dir = Path(v_cache) / f"{tag}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+    y0, y1, x0, x1 = cal.floor_roi
+    c_fl, _ = cv2.findContours(cal.valid_floor_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    roi_valid = cal.valid_floor_mask[y0:y1, x0:x1]
+
+    # Save session dark/light bg visualizations cleanly
+    bg_d_vis = cv2.cvtColor(bg_dark, cv2.COLOR_GRAY2BGR)
+    bg_l_vis = cv2.cvtColor(bg_light, cv2.COLOR_GRAY2BGR)
+    cv2.drawContours(bg_d_vis, c_fl, -1, (60, 230, 120), 2)
+    cv2.drawContours(bg_l_vis, c_fl, -1, (0, 220, 255), 2)
+
+    renderer = create_schematic_renderer()
+    valid_idxs = np.where(valid)[0]
+    t_intro = int(valid_idxs[0]) if valid_idxs.size > 0 else n_csv
+    px_pts = np.zeros((n_csv, 2), dtype=np.int32)
+    px_pts[valid] = renderer.cm_arr_to_px(x_arr[valid], y_arr[valid])
+
+    cap = cv2.VideoCapture(video_path)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or DEFAULT_FPS)
+
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_input": {},
+        "epoch_background": {},
+        "foreground_diff": {},
+        "candidate_detections": {},
+        "viterbi_schematic": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in stage_imgs}
+
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            fk = str(t)
+            l_on = bool(light_arr[t])
+            st_lbl = state_arr[t]
+            z_lbl = zone_arr[t]
+            t_sec = float(df["time_s"].iat[t])
+
+            # 1. Raw input
+            raw_p = st_dir / f"raw_input_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(frame, f"1. Raw Overhead IR Frame | f={t}", f"t={t_sec:.1f}s | light={'ON' if l_on else 'OFF'} | zone={z_lbl} | state={st_lbl}"))
+            stage_imgs["raw_input"][fk] = f"{tag}_stages/{raw_p.name}"
+            stage_metrics["raw_input"][fk] = {"time_s": round(t_sec, 2), "visible_light": "ON" if l_on else "OFF"}
+
+            # 3. Epoch-matched background
+            bg_vis = bg_l_vis if l_on else bg_d_vis
+            bg_p = st_dir / f"epoch_background_s{t:06d}.png"
+            cv2.imwrite(str(bg_p), _stage_banner(bg_vis, f"3. Epoch-Matched p90 Background ({'LIGHT' if l_on else 'DARK'}) | f={t}", "green/yellow=valid_floor_mask (shifted calibration)"))
+            stage_imgs["epoch_background"][fk] = f"{tag}_stages/{bg_p.name}"
+            stage_metrics["epoch_background"][fk] = {"epoch": "LIGHT" if l_on else "DARK", "shift_xy": [round(cal.shift_xy[0], 2), round(cal.shift_xy[1], 2)]}
+
+            # 4. Foreground diff
+            gray_u8 = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+            bg_u8 = bg_light if l_on else bg_dark
+            cur_r = gray_u8[y0:y1, x0:x1]
+            bg_r = bg_u8[y0:y1, x0:x1]
+            ref_cur = float(np.percentile(cur_r[roi_valid], 85)) if np.any(roi_valid) else 150.0
+            ref_bg = float(np.percentile(bg_r[roi_valid], 85)) if np.any(roi_valid) else 150.0
+            gain = float(np.clip(ref_cur / max(1.0, ref_bg), 0.75, 1.35))
+            diff_r = np.clip(bg_r.astype(np.float32) * gain - cur_r.astype(np.float32), 0.0, 255.0)
+            diff_r[~roi_valid] = 0.0
+            heat = cv2.applyColorMap(np.clip(diff_r * 2.4, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            fg_vis = frame.copy()
+            fg_vis[y0:y1, x0:x1] = cv2.addWeighted(frame[y0:y1, x0:x1], 0.35, heat, 0.65, 0.0)
+            cv2.drawContours(fg_vis, c_fl, -1, (0, 240, 150), 1)
+            fg_p = st_dir / f"foreground_diff_s{t:06d}.png"
+            cv2.imwrite(str(fg_p), _stage_banner(fg_vis, f"4. Normalized Floor Foreground Diff | f={t}", f"gain={gain:.3f} | max_diff={float(diff_r.max()):.1f}"))
+            stage_imgs["foreground_diff"][fk] = f"{tag}_stages/{fg_p.name}"
+            stage_metrics["foreground_diff"][fk] = {"gain": round(gain, 3), "max_diff": round(float(diff_r.max()), 1)}
+
+            # 5. Candidate detections
+            cand_vis = frame.copy()
+            cv2.drawContours(cand_vis, c_fl, -1, (70, 160, 100), 1)
+            nc = 0
+            if det_cand_count is not None and t < len(det_cand_count):
+                nc = int(det_cand_count[t])
+                for k in range(nc):
+                    wx, wy = float(det_cand_xy[t, k, 0]), float(det_cand_xy[t, k, 1])
+                    if not (np.isfinite(wx) and np.isfinite(wy)):
+                        continue
+                    pts_im = project_3d_points(cal.K, cal.dist, cal.rvec, cal.tvec, np.array([[wx, wy, MOUSE_CENTROID_Z_CM]], dtype=np.float64))[0]
+                    ux = int(round(pts_im[0]))
+                    uy = int(round(pts_im[1]))
+                    col = (0, 255, 140) if k == 0 else (0, 200, 255)
+                    cv2.circle(cand_vis, (ux, uy), 10 if k == 0 else 7, col, 2, cv2.LINE_AA)
+                    cv2.putText(cand_vis, f"C{k}({int(det_cand_area[t, k])}px)", (ux + 10, uy + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
+            c_p = st_dir / f"candidate_detections_s{t:06d}.png"
+            cv2.imwrite(str(c_p), _stage_banner(cand_vis, f"5. Pass-1 Candidate Detections (Z=1.5 cm) | f={t}", f"cand_count={nc} | zone={z_lbl} | state={st_lbl}"))
+            stage_imgs["candidate_detections"][fk] = f"{tag}_stages/{c_p.name}"
+            stage_metrics["candidate_detections"][fk] = {"cand_count": nc}
+
+            # 6. Viterbi geodesic schematic
+            out_vis = compose_dual_frame(frame, renderer, t, fps, x_arr, y_arr, light_arr, state_arr, px_pts, t_intro=t_intro)
+            v_p = st_dir / f"viterbi_schematic_s{t:06d}.png"
+            cv2.imwrite(str(v_p), _stage_banner(out_vis, f"6. Geodesic Viterbi & Occlusion Output | f={t}", f"pos=({x_arr[t]:.1f},{y_arr[t]:.1f})cm | zone={z_lbl} | state={st_lbl}"))
+            stage_imgs["viterbi_schematic"][fk] = f"{tag}_stages/{v_p.name}"
+            stage_metrics["viterbi_schematic"][fk] = {
+                "x_cm": None if not np.isfinite(x_arr[t]) else round(float(x_arr[t]), 2),
+                "y_cm": None if not np.isfinite(y_arr[t]) else round(float(y_arr[t]), 2),
+                "zone": z_lbl,
+                "tracking_state": st_lbl,
+            }
+    finally:
+        cap.release()
+        if det_data is not None:
+            det_data.close()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "h_box",
+        "script": str(Path(__file__).resolve()),
+        "video": str(Path(video_path).resolve()),
+        "tracked_video": str(Path(mp4_path).resolve()) if os.path.exists(mp4_path) else None,
+        "csv_path": str(Path(csv_path).resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_input", "title": "Raw Input Frame", "category": "input_sync", "description": "Source overhead IR frame and visible-light state.", "scope": "frame", "images": stage_imgs["raw_input"], "metrics": stage_metrics["raw_input"]},
+            {"id": "calibration", "title": "21-pt 3D Calibration", "category": "calibration", "description": "3D pinhole + radial distortion wireframe & phase-correlation camera shift alignment.", "scope": "session", "image": os.path.basename(cal_overlay), "metrics": {"rmse_px": round(float(cal.rmse_px), 3), "shift_xy": [round(cal.shift_xy[0], 2), round(cal.shift_xy[1], 2)]}},
+            {"id": "epoch_background", "title": "Epoch p90 Background", "category": "background", "description": "Separated Dark or Light p90 reference background with shifted floor mask.", "scope": "frame", "images": stage_imgs["epoch_background"], "metrics": stage_metrics["epoch_background"]},
+            {"id": "foreground_diff", "title": "Normalized Floor Diff", "category": "detection", "description": "Gain-normalized floor difference heatmap inside valid_floor_mask.", "scope": "frame", "images": stage_imgs["foreground_diff"], "metrics": stage_metrics["foreground_diff"]},
+            {"id": "candidate_detections", "title": "Pass-1 Candidates", "category": "detection", "description": "Extracted blobs projected to Z=1.5 cm world coordinates from _detections.npz.", "scope": "frame", "images": stage_imgs["candidate_detections"], "metrics": stage_metrics["candidate_detections"]},
+            {"id": "viterbi_schematic", "title": "Viterbi Trajectory & Schematic", "category": "temporal", "description": "Geodesic Viterbi path, wall-occlusion bridging, and rectified H-Box schematic.", "scope": "frame", "images": stage_imgs["viterbi_schematic"], "metrics": stage_metrics["viterbi_schematic"]},
+            {"id": "spotcheck_qc", "title": "Spotcheck Montage", "category": "qa", "description": "Stratified multi-frame montage across refuge, corridor, feeding zone, and occlusions.", "scope": "session", "image": os.path.basename(spot_png)},
+        ],
+    }
+    manifest_path = os.path.join(v_cache, f"{tag}_stages.json")
+    Path(manifest_path).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[{tag}] Saved stage bundle -> {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_one_video(
     tag: str,
     video_path: str,
@@ -1984,6 +2251,7 @@ def process_one_video(
     run_solve: bool,
     run_render: bool,
     skip_existing: bool,
+    inspect_stages: Optional[str] = None,
 ) -> str:
     """Process one video through selected stages."""
     v_out = output_dir if output_dir else os.path.dirname(video_path)
@@ -1993,17 +2261,20 @@ def process_one_video(
 
     csv_target = os.path.join(v_out, f"{tag}_tracked.csv")
     mp4_target = os.path.join(v_out, f"{tag}_tracked.mp4")
+    stages_json = os.path.join(v_cache, f"{tag}_stages.json")
 
     if skip_existing:
         csv_ok = (not run_solve) or os.path.exists(csv_target)
         mp4_ok = (not run_render) or os.path.exists(mp4_target)
-        if csv_ok and mp4_ok:
+        st_ok = (inspect_stages is None) or os.path.exists(stages_json)
+        if csv_ok and mp4_ok and st_ok:
             print(f"[{tag}] Outputs already exist; skipping (--skip-existing).")
             return tag
 
+    cal_obj: Optional[ArenaCalibration] = None
     det_npz = os.path.join(v_cache, f"{tag}_detections.npz")
     if run_extract:
-        det_npz, _ = extract_candidates(
+        det_npz, cal_obj = extract_candidates(
             video_path, tag, v_cache, ref_bg_path=ref_bg_path, auto_align=auto_align
         )
     if run_solve:
@@ -2012,6 +2283,17 @@ def process_one_video(
         solve_trajectory(det_npz, tag, video_path, v_out, v_cache)
     if run_render:
         render_video(video_path, tag, v_out)
+    if inspect_stages is not None:
+        export_stage_bundle(
+            video_path=video_path,
+            tag=tag,
+            v_out=v_out,
+            v_cache=v_cache,
+            cal=cal_obj,
+            ref_bg_path=ref_bg_path,
+            auto_align=auto_align,
+            inspect_spec=inspect_stages,
+        )
 
     return tag
 
@@ -2062,6 +2344,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--solve-only", action="store_true", help="Run Pass 2 solver + CSV only")
     parser.add_argument("--render-only", action="store_true", help="Run Pass 3 MP4 render only")
     parser.add_argument("--verify-cal", action="store_true", help="Verify canonical 3D camera calibration and exit")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -2758,6 +3047,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 run_solve=run_solve,
                 run_render=run_render,
                 skip_existing=args.skip_existing,
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} worker processes...")
@@ -2775,6 +3065,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     run_solve,
                     run_render,
                     args.skip_existing,
+                    args.inspect_stages,
                 )
                 for tag, vp in videos
             ]

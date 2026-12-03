@@ -43,7 +43,7 @@ python assays/dunnart/predation/track_predation_dunnart.py path/to/dunnart_video
 python assays/dunnart/predation/track_predation_dunnart.py path/to/video.mp4 --no-video
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

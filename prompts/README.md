@@ -23,7 +23,7 @@ Crucially, **neither [`spec2track_assay_prompt.md`](spec2track_assay_prompt.md) 
 1. Copy [`spec2track_assay_prompt.md`](spec2track_assay_prompt.md) into a new species/assay folder (e.g., `assays/<species>/<your_assay>/spec.md`).
 2. Fill in the bracketed domain fields for your rig, animals, and endpoints.
 3. Provide both `spec.md` and [`spec2track_development_protocol.md`](spec2track_development_protocol.md) plus your sample development videos to a multimodal, code-executing LLM agent.
-4. Review `_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`, and `_tracked.mp4` (using [`review_tracked_video.py`](../utils/review_tracked_video.py) to export `<stem>_feedback.md` if needed), and freeze the resulting standalone Python script.
+4. Review `_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`, and `_tracked.mp4`—using [`review_tracked_video.py`](../utils/review_tracked_video.py) to inspect both final overlays (`Video Review` tab) and sequential intermediate operations (`Pipeline Stages` tab, via optional `--inspect-stages` or `_tracking_cache/` fallback) and export `<stem>_feedback.md` if needed—and freeze the resulting standalone Python script.
 
 See the [Workflow Guide](../docs/workflow_guide.md) for the full step-by-step protocol.
 

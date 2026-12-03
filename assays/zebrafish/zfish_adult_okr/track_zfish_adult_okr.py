@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import json
 import math
 import multiprocessing as mp
 import os
@@ -2147,6 +2148,224 @@ def run_audit(video_path: Path, calib: SessionCalibration, df: pd.DataFrame) -> 
     )
 
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 960) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:85], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:105], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    vid: Path,
+    c_root: Path,
+    mp4_path: Path,
+    csv_path: Path,
+    calib: SessionCalibration,
+    arr_canon: np.ndarray,
+    df: pd.DataFrame,
+    cal_path: Path,
+    spot_path: Path,
+    trace_path: Path,
+    inspect_spec: str,
+    head_x_c: Optional[np.ndarray] = None,
+    head_y_c: Optional[np.ndarray] = None,
+    head_ang_c: Optional[np.ndarray] = None,
+) -> Path:
+    """Export sequential pipeline stage visualizations and <stem>_stages.json manifest."""
+    stem = vid.stem
+    c_root.mkdir(parents=True, exist_ok=True)
+    st_dir = c_root / f"{stem}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(df)
+    st_arr = df["tracking_state"].astype(str).to_numpy()
+    l_deg = df["left_eye_rel_deg"].to_numpy(dtype=np.float64)
+    r_deg = df["right_eye_rel_deg"].to_numpy(dtype=np.float64)
+    conj = df["conjugate_eye_angle_deg"].to_numpy(dtype=np.float64)
+
+    auto_cands: List[int] = [int(calib.burst_start)]
+    vis_idx = np.where(st_arr == "visible")[0]
+    if len(vis_idx) > 0:
+        auto_cands.append(int(vis_idx[int(np.nanargmin(conj[vis_idx]))]))
+        auto_cands.append(int(vis_idx[int(np.nanargmax(conj[vis_idx]))]))
+        dc = np.abs(np.diff(conj, prepend=conj[0]))
+        dc[~np.isfinite(dc)] = -1.0
+        if float(dc.max()) > 0:
+            auto_cands.append(int(np.argmax(dc)))
+    for bad_st in ("struggle", "low_conf", "flash", "occluded"):
+        b_idx = np.where(st_arr == bad_st)[0]
+        if len(b_idx) > 0:
+            auto_cands.append(int(b_idx[len(b_idx) // 2]))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n, auto_cands, default_count=8)
+
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_canonical_sync": {},
+        "head_stabilization": {},
+        "eye_polar_patches": {},
+        "eye_angle_fit": {},
+        "tracked_overlay": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in stage_imgs}
+
+    cap = cv2.VideoCapture(str(vid))
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, raw_bgr = cap.read()
+            if not ok or raw_bgr is None:
+                continue
+            if raw_bgr.ndim == 2:
+                raw_bgr = cv2.cvtColor(raw_bgr, cv2.COLOR_GRAY2BGR)
+            fk = str(t)
+            st_lbl = st_arr[t]
+            ep_lbl = str(df["stim_epoch"].iat[t])
+            fl_lbl = str(df["sync_flash"].iat[t])
+
+            # 1. Raw Canonical + Sync State
+            canon_u8 = arr_canon[t] if t < len(arr_canon) else rotate_image_cardinal(frame_to_gray(raw_bgr, calib.is_mono), calib.k_rot)
+            canon_bgr = cv2.cvtColor(canon_u8, cv2.COLOR_GRAY2BGR)
+            raw_p = st_dir / f"raw_canonical_sync_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(canon_bgr, f"1. Canonical Orientation & Flash Sync | f={t}", f"t={df['time_s'].iat[t]:.2f}s | k_rot={calib.k_rot} | epoch={ep_lbl} | flash={fl_lbl} | state={st_lbl}"))
+            stage_imgs["raw_canonical_sync"][fk] = f"{stem}_stages/{raw_p.name}"
+            stage_metrics["raw_canonical_sync"][fk] = {"epoch": ep_lbl, "sync_flash": fl_lbl, "state": st_lbl}
+
+            # Compute head-stabilized patch
+            hx_c = float(head_x_c[t]) if (head_x_c is not None and np.isfinite(head_x_c[t])) else float(calib.head_x0_c)
+            hy_c = float(head_y_c[t]) if (head_y_c is not None and np.isfinite(head_y_c[t])) else float(calib.head_y0_c)
+            ha_c = float(head_ang_c[t]) if (head_ang_c is not None and np.isfinite(head_ang_c[t])) else float(calib.head_ang0_img_rad)
+            M_s2c = _pose_to_M_stab2canon(hx_c, hy_c, ha_c, calib.warp_iod_px)
+            stab_u8 = cv2.warpAffine(canon_u8, M_s2c, (STAB_W, STAB_H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+            ref_stab = calib.med_head_stab if calib.med_head_stab is not None else stab_u8
+
+            # 3. 3-DOF Head Stabilization vs Reference + Residual Diff
+            abs_d = cv2.absdiff(stab_u8, ref_stab.astype(np.uint8))
+            d_heat = cv2.applyColorMap(np.clip(abs_d.astype(np.float32) * 3.0, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            p_cur = cv2.cvtColor(stab_u8, cv2.COLOR_GRAY2BGR)
+            p_ref = cv2.cvtColor(ref_stab.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            cv2.putText(p_cur, "Stabilized Frame", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 235, 255), 1, cv2.LINE_AA)
+            cv2.putText(p_ref, "Median Head Ref", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 160), 1, cv2.LINE_AA)
+            cv2.putText(d_heat, "|Cur - Ref| Heatmap", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
+            stab_trip = np.hstack([p_cur, p_ref, d_heat])
+            hs_p = st_dir / f"head_stabilization_s{t:06d}.png"
+            h_cc = df["head_corr"].iat[t]
+            hcc_s = f"{h_cc:.3f}" if np.isfinite(h_cc) else "NaN"
+            cv2.imwrite(str(hs_p), _stage_banner(stab_trip, f"3. 3-DOF ECC Head Stabilization | f={t}", f"head_corr={hcc_s} | mean_abs_diff={float(abs_d.mean()):.1f}"))
+            stage_imgs["head_stabilization"][fk] = f"{stem}_stages/{hs_p.name}"
+            stage_metrics["head_stabilization"][fk] = {"head_corr": None if not np.isfinite(h_cc) else round(float(h_cc), 3)}
+
+            # 4. Left & Right Stabilized Eye Patches + Gradient Magnitude
+            patch_tiles: List[np.ndarray] = []
+            stab_f32 = stab_u8.astype(np.float32)
+            for eye, lbl in ((calib.left_eye, "Left Eye"), (calib.right_eye, "Right Eye")):
+                r_box = int(max(44, round(1.35 * eye.semi_major_s)))
+                x_lo = max(0, int(round(eye.cx_s)) - r_box)
+                x_hi = min(STAB_W, int(round(eye.cx_s)) + r_box)
+                y_lo = max(0, int(round(eye.cy_s)) - r_box)
+                y_hi = min(STAB_H, int(round(eye.cy_s)) + r_box)
+                ep = stab_f32[y_lo:y_hi, x_lo:x_hi]
+                gm = _grad_mag(ep)
+                e_bgr = cv2.resize(cv2.cvtColor(ep.astype(np.uint8), cv2.COLOR_GRAY2BGR), (220, 220), interpolation=cv2.INTER_NEAREST)
+                g_bgr = cv2.resize(cv2.applyColorMap(np.clip(gm * 1.4, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO), (220, 220), interpolation=cv2.INTER_NEAREST)
+                cv2.putText(e_bgr, f"{lbl} ROI", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 240, 255), 1, cv2.LINE_AA)
+                cv2.putText(g_bgr, f"{lbl} Grad", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
+                patch_tiles.extend([e_bgr, g_bgr])
+            eye_strip = np.hstack(patch_tiles)
+            ep_p = st_dir / f"eye_polar_patches_s{t:06d}.png"
+            cv2.imwrite(str(ep_p), _stage_banner(eye_strip, f"4. Eye ROIs & Gradient Features | f={t}", f"L_rel={l_deg[t]:+.2f}deg | R_rel={r_deg[t]:+.2f}deg"))
+            stage_imgs["eye_polar_patches"][fk] = f"{stem}_stages/{ep_p.name}"
+            stage_metrics["eye_polar_patches"][fk] = {"left_eye_rel_deg": None if not np.isfinite(l_deg[t]) else round(float(l_deg[t]), 2), "right_eye_rel_deg": None if not np.isfinite(r_deg[t]) else round(float(r_deg[t]), 2)}
+
+            # 5. Eye Angle Fit overlay (right zoom panel from _draw_frame_overlays) & 6. Full tracked overlay
+            comp = _draw_frame_overlays(raw_bgr, df, t, calib)
+            # Extract right zoomed eye panel cleanly (panel_h=540 right-hand square)
+            zoom_crop = comp[:540, -540:].copy()
+            ea_p = st_dir / f"eye_angle_fit_s{t:06d}.png"
+            cv2.imwrite(str(ea_p), _stage_banner(zoom_crop, f"5. Spherical Eye Model & Iris Chord Fit | f={t}", f"Conj={conj[t]:+.2f}deg | state={st_lbl}", max_w=720))
+            stage_imgs["eye_angle_fit"][fk] = f"{stem}_stages/{ea_p.name}"
+            stage_metrics["eye_angle_fit"][fk] = {"conjugate_deg": None if not np.isfinite(conj[t]) else round(float(conj[t]), 2)}
+
+            ov_p = st_dir / f"tracked_overlay_s{t:06d}.png"
+            cv2.imwrite(str(ov_p), _stage_banner(comp, f"6. Full Tracked Eye/Head Verification Overlay | f={t}", f"state={st_lbl} | epoch={ep_lbl}"))
+            stage_imgs["tracked_overlay"][fk] = f"{stem}_stages/{ov_p.name}"
+            stage_metrics["tracked_overlay"][fk] = {"tracking_state": st_lbl}
+    finally:
+        cap.release()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "zfish_adult",
+        "script": str(Path(__file__).resolve()),
+        "video": str(vid.resolve()),
+        "tracked_video": str(mp4_path.resolve()) if mp4_path.is_file() else None,
+        "csv_path": str(csv_path.resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_canonical_sync", "title": "Canonical Frame & Sync", "category": "input_sync", "description": "Canonical head-upward rotated frame with flash & stimulus epoch detection.", "scope": "frame", "images": stage_imgs["raw_canonical_sync"], "metrics": stage_metrics["raw_canonical_sync"]},
+            {"id": "anatomy_calibration", "title": "Cranial & Eyeball Calibration", "category": "calibration", "description": "Bilateral valley-depth head silhouette, symmetry refinement, and spherical eye calibration.", "scope": "session", "image": cal_path.name, "metrics": {"iod_px": round(float(calib.iod_px), 1), "k_rot": int(calib.k_rot)}},
+            {"id": "head_stabilization", "title": "3-DOF ECC Head Stabilization", "category": "background", "description": "Rigid head-stabilized frame vs. median reference and residual motion map.", "scope": "frame", "images": stage_imgs["head_stabilization"], "metrics": stage_metrics["head_stabilization"]},
+            {"id": "eye_polar_patches", "title": "Eye ROIs & Gradients", "category": "detection", "description": "Left and right eye intensity ROIs + Sobel gradient magnitude for hybrid ZNCC matching.", "scope": "frame", "images": stage_imgs["eye_polar_patches"], "metrics": stage_metrics["eye_polar_patches"]},
+            {"id": "eye_angle_fit", "title": "Spherical Iris Chord Fit", "category": "anatomy", "description": "Head-stabilized RPE + cornea arc fit & iris rotation angles.", "scope": "frame", "images": stage_imgs["eye_angle_fit"], "metrics": stage_metrics["eye_angle_fit"]},
+            {"id": "tracked_overlay", "title": "Final Tracked Overlay", "category": "temporal", "description": "Dual-panel verification overlay with struggle/flash state masking.", "scope": "frame", "images": stage_imgs["tracked_overlay"], "metrics": stage_metrics["tracked_overlay"]},
+            {"id": "spotcheck_qc", "title": "Spotcheck Montage", "category": "qa", "description": "Multi-frame montage across OKR epochs, peak saccades, flashes, and struggles.", "scope": "session", "image": spot_path.name},
+            {"id": "trace_qc", "title": "Full-Session Trace QC", "category": "qa", "description": "Eye angles, vergence, head motion, correlation, and stimulus epochs.", "scope": "session", "image": trace_path.name},
+        ],
+    }
+    manifest_path = c_root / f"{stem}_stages.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[Stages] Wrote {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_single_video(
     video_path: Path,
     output_dir: Optional[Path] = None,
@@ -2157,6 +2376,7 @@ def process_single_video(
     skip_existing: bool = False,
     video_stride: int = 1,
     video_fps: Optional[float] = None,
+    inspect_stages: Optional[str] = None,
 ) -> Path:
     """Process one agarose-embedded adult zebrafish recording end-to-end."""
     vid = video_path.resolve()
@@ -2168,8 +2388,9 @@ def process_single_video(
     cal_path = c_root / f"{vid.stem}_cal_overlay.png"
     spot_path = c_root / f"{vid.stem}_spotcheck.png"
     trace_path = c_root / f"{vid.stem}_trace_qc.png"
+    stages_json = c_root / f"{vid.stem}_stages.json"
 
-    if skip_existing and csv_path.exists() and (no_video or mp4_path.exists()):
+    if skip_existing and csv_path.exists() and (no_video or mp4_path.exists()) and ((inspect_stages is None) or stages_json.exists()):
         print(f"[Skip] Outputs already exist for {vid.name}")
         return csv_path
 
@@ -2178,6 +2399,9 @@ def process_single_video(
         save_cal_overlay(calib, cal_path)
         return cal_path
 
+    head_x_c: Optional[np.ndarray] = None
+    head_y_c: Optional[np.ndarray] = None
+    head_ang_c: Optional[np.ndarray] = None
     if from_csv:
         if not csv_path.exists():
             raise FileNotFoundError(f"--from-csv requested, but CSV missing: {csv_path}")
@@ -2245,6 +2469,24 @@ def process_single_video(
     if not no_video:
         render_verification_video(vid, mp4_path, calib, df, video_stride=video_stride, video_fps=video_fps)
 
+    if inspect_stages is not None:
+        export_stage_bundle(
+            vid=vid,
+            c_root=c_root,
+            mp4_path=mp4_path,
+            csv_path=csv_path,
+            calib=calib,
+            arr_canon=arr_canon,
+            df=df,
+            cal_path=cal_path,
+            spot_path=spot_path,
+            trace_path=trace_path,
+            inspect_spec=inspect_stages,
+            head_x_c=head_x_c,
+            head_y_c=head_y_c,
+            head_ang_c=head_ang_c,
+        )
+
     return csv_path
 
 
@@ -2265,6 +2507,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos.")
     parser.add_argument("--video-stride", type=int, default=1, help="Frame stride when rendering *_tracked.mp4 (default: 1).")
     parser.add_argument("--video-fps", type=float, default=None, help="Playback FPS for *_tracked.mp4 (default: source fps / stride).")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -2666,6 +2915,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 skip_existing=args.skip_existing,
                 video_stride=max(1, int(args.video_stride)),
                 video_fps=args.video_fps,
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} workers...")
@@ -2680,6 +2930,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "skip_existing": args.skip_existing,
                 "video_stride": max(1, int(args.video_stride)),
                 "video_fps": args.video_fps,
+                "inspect_stages": args.inspect_stages,
             }
             for v in videos
         ]

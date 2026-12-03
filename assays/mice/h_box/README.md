@@ -39,7 +39,7 @@ python assays/mice/h_box/track_hbox.py path/to/hbox_videos --workers 2 --skip-ex
 python assays/mice/h_box/track_hbox.py path/to/recording.avi --no-video
 ```
 
-Key `track_hbox.py` flags: `--output-dir`, `--cache-dir`, `--ref-bg`, `--no-align`, `--no-video`, `--workers`, `--skip-existing`, `--extract-only`, `--solve-only`, `--render-only`, `--verify-cal`, `--gui`, `--no-gui`.
+Key `track_hbox.py` flags: `--output-dir`, `--cache-dir`, `--ref-bg`, `--no-align`, `--no-video`, `--workers`, `--skip-existing`, `--extract-only`, `--solve-only`, `--render-only`, `--verify-cal`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

@@ -43,7 +43,7 @@ python assays/mice/predation/track_predation_mouse.py path/to/predation_videos -
 python assays/mice/predation/track_predation_mouse.py path/to/video.mp4 --no-video
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

@@ -41,7 +41,7 @@ python assays/zebrafish/zfish_larval_okr_tail/track_zfish_larval_okr_tail.py pat
 python assays/zebrafish/zfish_larval_okr_tail/track_zfish_larval_okr_tail.py path/to/video.avi --from-csv
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride`, `--video-fps`, `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride`, `--video-fps`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

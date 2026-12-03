@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import math
 import os
 import queue
@@ -1942,6 +1943,267 @@ def run_audit(
 # Step 6: Per-Video Pipeline Driver
 # =============================================================================
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 960) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:85], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:105], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    video_path: Path,
+    c_base: Path,
+    mp4_path: Path,
+    csv_path: Path,
+    calib: CalibrationData,
+    bg_p95: np.ndarray,
+    x_cm: np.ndarray,
+    y_cm: np.ndarray,
+    dist_sh: np.ndarray,
+    heading_deg: np.ndarray,
+    speed: np.ndarray,
+    stim_on: np.ndarray,
+    pulse_id: np.ndarray,
+    is_vis: np.ndarray,
+    cal_png: Path,
+    spot_png: Path,
+    trace_png: Path,
+    p1: Optional[Pass1Data],
+    inspect_spec: str,
+) -> Path:
+    """Export sequential pipeline stage visualizations and <stem>_stages.json manifest."""
+    stem = video_path.stem
+    c_base.mkdir(parents=True, exist_ok=True)
+    st_dir = c_base / f"{stem}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(x_cm)
+    auto_cands: List[int] = []
+    off_idx = np.where(~stim_on)[0]
+    if len(off_idx) > 0:
+        auto_cands.append(int(off_idx[min(len(off_idx) - 1, max(0, len(off_idx) // 4))]))
+    on_idx = np.where(stim_on)[0]
+    if len(on_idx) > 0:
+        auto_cands.append(int(on_idx[0]))
+        auto_cands.append(int(on_idx[len(on_idx) // 2]))
+    if float(np.nanmax(speed)) > 0:
+        auto_cands.append(int(np.nanargmax(speed)))
+    occ_idx = np.where(~is_vis)[0]
+    if len(occ_idx) > 0:
+        auto_cands.append(int(occ_idx[len(occ_idx) // 2]))
+    d_hdg = np.abs(np.diff(heading_deg, prepend=heading_deg[0]))
+    d_hdg = np.minimum(d_hdg, 360.0 - d_hdg)
+    auto_cands.append(int(np.argmax(d_hdg)))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n, auto_cands, default_count=8)
+
+    # 3. Session background + floor & shelter masks
+    bg_vis = bg_p95.copy()
+    c_fl, _ = cv2.findContours(calib.valid_floor_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    c_sh, _ = cv2.findContours(calib.shelter_img_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(bg_vis, c_fl, -1, (60, 230, 120), 2)
+    cv2.drawContours(bg_vis, c_sh, -1, (220, 80, 240), 2)
+    mx0, my0, mx1, my1 = calib.mirror_bbox
+    cv2.rectangle(bg_vis, (mx0, my0), (mx1, my1), (0, 230, 255), 2)
+    bg_path = st_dir / "background_p95.png"
+    cv2.imwrite(str(bg_path), _stage_banner(bg_vis, "3. Reference Background (p95) & Floor/Shelter Masks", "green=valid_floor_mask | magenta=shelter_img_mask | yellow=mirror_bbox"))
+
+    ys_f, xs_f = np.where(calib.valid_floor_mask)
+    y0, y1 = max(0, int(ys_f.min()) - 2), min(calib.height, int(ys_f.max()) + 3)
+    x0, x1 = max(0, int(xs_f.min()) - 2), min(calib.width, int(xs_f.max()) + 3)
+    valid_roi = calib.valid_floor_mask[y0:y1, x0:x1]
+    shelter_roi = calib.shelter_img_mask[y0:y1, x0:x1]
+    bg_r_roi = bg_p95[y0:y1, x0:x1, 2]
+
+    clear_mask = calib.inner_floor_mask & (~calib.shelter_img_mask)
+    sub_mask = clear_mask[y0:y1:4, x0:x1:4]
+    in_ys_s, in_xs_s = np.where(sub_mask)
+    in_ys, in_xs = in_ys_s * 4 + y0, in_xs_s * 4 + x0
+    ref_vals = bg_p95[in_ys, in_xs, 2]
+    ref_p85 = float(np.percentile(ref_vals, 85)) if len(ref_vals) > 20 else 220.0
+    p85_rank = 0.85 * len(in_ys)
+    ramp = np.arange(256, dtype=np.float32)
+
+    renderer = SchematicRenderer(calib)
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_input": {},
+        "floor_diff_mask": {},
+        "anatomy_heading_cues": {},
+        "viterbi_schematic": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {
+        "raw_input": {},
+        "floor_diff_mask": {},
+        "anatomy_heading_cues": {},
+        "viterbi_schematic": {},
+    }
+
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            fk = str(t)
+
+            # 1. Raw input + mirror ROI
+            raw_vis = frame.copy()
+            cv2.rectangle(raw_vis, (mx0, my0), (mx1, my1), (0, 255, 255) if stim_on[t] else (160, 180, 90), 2)
+            raw_p = st_dir / f"raw_input_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(raw_vis, f"1. Raw Input Frame & Mirror Sync | f={t}", f"t={t/calib.fps:.2f}s | stim={'ON' if stim_on[t] else 'OFF'} | state={'visible' if is_vis[t] else 'occluded'}"))
+            stage_imgs["raw_input"][fk] = f"{stem}_stages/{raw_p.name}"
+            stage_metrics["raw_input"][fk] = {"time_s": round(t / calib.fps, 3), "stimulus": "ON" if stim_on[t] else "OFF"}
+
+            # 4. Floor diff & foreground mask
+            cur_r = frame[:, :, 2]
+            vals = cur_r[in_ys, in_xs]
+            if len(vals) >= 20:
+                cdf = np.cumsum(np.bincount(vals, minlength=256))
+                cur_p85 = float(np.searchsorted(cdf, p85_rank))
+                gain = float(np.clip(cur_p85 / max(ref_p85, 1.0), 0.70, 1.35))
+                scaled_bg = cv2.LUT(bg_r_roi, np.clip(ramp * gain + 0.5, 0.0, 255.0).astype(np.uint8))
+            else:
+                scaled_bg = bg_r_roi
+            diff_r = cv2.subtract(scaled_bg, cur_r[y0:y1, x0:x1])
+            body_mask = np.zeros_like(diff_r, dtype=np.uint8)
+            body_mask[valid_roi & (~shelter_roi) & (diff_r > 42)] = 255
+            body_mask[valid_roi & shelter_roi & (diff_r > 35)] = 255
+            body_mask = cv2.morphologyEx(body_mask, cv2.MORPH_OPEN, K_5_ELL)
+            sh_closed = cv2.morphologyEx(body_mask, cv2.MORPH_CLOSE, K_11_ELL)
+            body_mask[shelter_roi] = sh_closed[shelter_roi]
+            body_mask = cv2.morphologyEx(body_mask, cv2.MORPH_OPEN, K_11_ELL)
+
+            diff_masked = np.where(valid_roi, diff_r, 0).astype(np.uint8)
+            heat_roi = cv2.applyColorMap(np.clip(diff_masked.astype(np.float32) * 2.2, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            full_heat = frame.copy()
+            full_heat[y0:y1, x0:x1] = cv2.addWeighted(frame[y0:y1, x0:x1], 0.35, heat_roi, 0.65, 0.0)
+            c_bm, _ = cv2.findContours(body_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(full_heat[y0:y1, x0:x1], c_bm, -1, (0, 255, 160), 2)
+            diff_p = st_dir / f"floor_diff_mask_s{t:06d}.png"
+            fg_area = int((body_mask > 0).sum())
+            cv2.imwrite(str(diff_p), _stage_banner(full_heat, f"4. Floor-Masked Diff & Body Mask | f={t}", f"fg_area={fg_area}px | max_diff={int(diff_masked.max())}"))
+            stage_imgs["floor_diff_mask"][fk] = f"{stem}_stages/{diff_p.name}"
+            stage_metrics["floor_diff_mask"][fk] = {"fg_area_px": fg_area, "max_diff": int(diff_masked.max())}
+
+            # 5. Zoomed Anatomy & Heading Cues
+            pt_m = project_world_to_img(np.array([[float(x_cm[t]), float(y_cm[t])]]), calib.params, z_plane=MOUSE_Z_CM)[0]
+            ux, uy = int(round(pt_m[0])), int(round(pt_m[1]))
+            half_crop = 110
+            cx0, cx1 = max(0, ux - half_crop), min(calib.width, ux + half_crop)
+            cy0, cy1 = max(0, uy - half_crop), min(calib.height, uy + half_crop)
+            crop = frame[cy0:cy1, cx0:cx1].copy()
+            if cx1 > cx0 and cy1 > cy0:
+                if (y1 > cy0 and y0 < cy1) and (x1 > cx0 and x0 < cx1):
+                    oy0, oy1 = max(cy0, y0), min(cy1, y1)
+                    ox0, ox1 = max(cx0, x0), min(cx1, x1)
+                    sub_bm = body_mask[oy0 - y0 : oy1 - y0, ox0 - x0 : ox1 - x0]
+                    c_sub, _ = cv2.findContours(sub_bm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    cv2.drawContours(crop[oy0 - cy0 : oy1 - cy0, ox0 - cx0 : ox1 - cx0], c_sub, -1, (0, 230, 140), 2)
+                hrad = math.radians(float(heading_deg[t]))
+                pt_h = project_world_to_img(np.array([[float(x_cm[t]) + 4.5 * math.cos(hrad), float(y_cm[t]) + 4.5 * math.sin(hrad)]]), calib.params, z_plane=MOUSE_Z_CM)[0]
+                p0_c = (ux - cx0, uy - cy0)
+                p1_c = (int(round(pt_h[0])) - cx0, int(round(pt_h[1])) - cy0)
+                cv2.circle(crop, p0_c, 5, (0, 255, 120), -1, cv2.LINE_AA)
+                cv2.arrowedLine(crop, p0_c, p1_c, (0, 235, 255), 2, cv2.LINE_AA, tipLength=0.32)
+                crop = cv2.resize(crop, (520, int(round(520 * crop.shape[0] / max(1, crop.shape[1])))), interpolation=cv2.INTER_NEAREST)
+            ana_p = st_dir / f"anatomy_heading_cues_s{t:06d}.png"
+            cue_info = f"hdg={heading_deg[t]:+.1f}deg"
+            if p1 is not None and t < p1.n_frames and p1.cand_n[t] > 0:
+                cue_info += f" | tail_conf={float(p1.cand_tail_conf[t, 0]):.2f} | head_conf={float(p1.cand_head_conf[t, 0]):.2f} | ecc={float(p1.cand_ecc[t, 0]):.2f}"
+            cv2.imwrite(str(ana_p), _stage_banner(crop, f"5. Torso & 360-deg Heading Cues | f={t}", cue_info, max_w=720))
+            stage_imgs["anatomy_heading_cues"][fk] = f"{stem}_stages/{ana_p.name}"
+            stage_metrics["anatomy_heading_cues"][fk] = {"heading_deg": round(float(heading_deg[t]), 2)}
+
+            # 6. Final Viterbi & Schematic Output
+            out_vis = renderer.render_frame(frame, t, x_cm, y_cm, dist_sh, heading_deg, speed, stim_on, pulse_id, is_vis)
+            v_p = st_dir / f"viterbi_schematic_s{t:06d}.png"
+            cv2.imwrite(str(v_p), _stage_banner(out_vis, f"6. Viterbi Trajectory & Schematic Output | f={t}", f"x={x_cm[t]:.1f}cm, y={y_cm[t]:.1f}cm, dist_sh={dist_sh[t]:.1f}cm, spd={speed[t]:.1f}cm/s"))
+            stage_imgs["viterbi_schematic"][fk] = f"{stem}_stages/{v_p.name}"
+            stage_metrics["viterbi_schematic"][fk] = {
+                "x_cm": round(float(x_cm[t]), 2),
+                "y_cm": round(float(y_cm[t]), 2),
+                "speed_cm_s": round(float(speed[t]), 2),
+                "distance_to_shelter_cm": round(float(dist_sh[t]), 2),
+                "tracking_state": "visible" if is_vis[t] else "occluded",
+            }
+    finally:
+        cap.release()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "looming",
+        "script": str(Path(__file__).resolve()),
+        "video": str(video_path.resolve()),
+        "tracked_video": str(mp4_path.resolve()) if mp4_path.is_file() else None,
+        "csv_path": str(csv_path.resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_input", "title": "Raw Frame & Mirror Sync", "category": "input_sync", "description": "Raw RGB frame overlaid with stimulus mirror ROI.", "scope": "frame", "images": stage_imgs["raw_input"], "metrics": stage_metrics["raw_input"]},
+            {"id": "arena_calibration", "title": "3D Arena Calibration", "category": "calibration", "description": "Perspective floor wireframe, shelter dome circle, and mirror monitor fit.", "scope": "session", "image": cal_png.name, "metrics": {"rmse_px": round(float(calib.rmse_px), 3), "shelter_xy_cm": f"({calib.shelter_x_cm:.1f}, {calib.shelter_y_cm:.1f})"}},
+            {"id": "background_p95", "title": "Background & Floor/Shelter Masks", "category": "background", "description": "p95 session background with valid floor, shelter, and mirror ROI contours.", "scope": "session", "image": f"{stem}_stages/{bg_path.name}"},
+            {"id": "floor_diff_mask", "title": "Floor-Masked Diff & Body Mask", "category": "detection", "description": "Gain-normalized floor difference heatmap (reflectivity outside floor excluded).", "scope": "frame", "images": stage_imgs["floor_diff_mask"], "metrics": stage_metrics["floor_diff_mask"]},
+            {"id": "anatomy_heading_cues", "title": "Torso & Heading Cues", "category": "anatomy", "description": "Zoomed mouse contour, PCA torso axis, tail/snout cues, and 360-deg heading arrow.", "scope": "frame", "images": stage_imgs["anatomy_heading_cues"], "metrics": stage_metrics["anatomy_heading_cues"]},
+            {"id": "viterbi_schematic", "title": "Viterbi Trajectory & Schematic", "category": "temporal", "description": "Smoothed DP trajectory, circular heading output, and rectified arena schematic.", "scope": "frame", "images": stage_imgs["viterbi_schematic"], "metrics": stage_metrics["viterbi_schematic"]},
+            {"id": "spotcheck_qc", "title": "Spotcheck Montage", "category": "qa", "description": "12-panel stratified audit grid across baseline, stimulus, shelter, and max jumps.", "scope": "session", "image": spot_png.name},
+            {"id": "trace_qc", "title": "Full-Session Trace QC", "category": "qa", "description": "Position, speed, shelter distance, heading, and mirror Blue trace.", "scope": "session", "image": trace_png.name},
+        ],
+    }
+    manifest_path = c_base / f"{stem}_stages.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[Stages] Wrote {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_one_video(
     video_path: Path,
     output_dir: Optional[Path] = None,
@@ -1950,6 +2212,7 @@ def process_one_video(
     no_video: bool = False,
     from_csv: bool = False,
     skip_existing: bool = False,
+    inspect_stages: Optional[str] = None,
 ) -> str:
     """Run full calibration, tracking, CSV export, verification MP4, and QC plots for one video."""
     out_base = output_dir.resolve() if output_dir is not None else video_path.parent
@@ -1961,9 +2224,11 @@ def process_one_video(
     cal_png = c_base / f"{stem}_cal_overlay.png"
     spot_png = c_base / f"{stem}_spotcheck.png"
     trace_png = c_base / f"{stem}_trace_qc.png"
+    stages_json = c_base / f"{stem}_stages.json"
 
     if skip_existing and not calibrate_only:
-        if csv_path.is_file() and (no_video or mp4_path.is_file()):
+        st_ok = (inspect_stages is None) or stages_json.is_file()
+        if csv_path.is_file() and (no_video or mp4_path.is_file()) and st_ok:
             print(f"[Skip] Outputs already exist for {video_path.name}")
             return stem
 
@@ -1975,6 +2240,7 @@ def process_one_video(
     if calibrate_only:
         return stem
 
+    p1: Optional[Pass1Data] = None
     if from_csv and csv_path.is_file():
         df = pd.read_csv(csv_path)
         x_cm = df["x_cm"].to_numpy(dtype=np.float64)
@@ -2006,6 +2272,29 @@ def process_one_video(
     if not no_video:
         render_verification_video(video_path, mp4_path, calib, x_cm, y_cm, dist_sh, heading_deg, speed, stim_on, pulse_id, is_vis)
 
+    if inspect_stages is not None:
+        export_stage_bundle(
+            video_path=video_path,
+            c_base=c_base,
+            mp4_path=mp4_path,
+            csv_path=csv_path,
+            calib=calib,
+            bg_p95=bg_p95,
+            x_cm=x_cm,
+            y_cm=y_cm,
+            dist_sh=dist_sh,
+            heading_deg=heading_deg,
+            speed=speed,
+            stim_on=stim_on,
+            pulse_id=pulse_id,
+            is_vis=is_vis,
+            cal_png=cal_png,
+            spot_png=spot_png,
+            trace_png=trace_png,
+            p1=p1,
+            inspect_spec=inspect_stages,
+        )
+
     return stem
 
 
@@ -2031,6 +2320,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--from-csv", action="store_true", help="Reload existing *_tracked.csv and render MP4 + QC.")
     parser.add_argument("--skip-existing", action="store_true", help="Skip videos whose CSV (and MP4) already exist.")
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos.")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -2580,6 +2876,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 no_video=args.no_video,
                 from_csv=args.from_csv,
                 skip_existing=args.skip_existing,
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} workers...")
@@ -2594,6 +2891,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     args.no_video,
                     args.from_csv,
                     args.skip_existing,
+                    args.inspect_stages,
                 )
                 for vp in videos
             ]

@@ -42,7 +42,7 @@ python assays/mice/pole_descent/track_pole_descent.py path/to/pole_descent_video
 python assays/mice/pole_descent/track_pole_descent.py path/to/video.mp4 --calibrate-only
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

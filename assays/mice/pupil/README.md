@@ -49,7 +49,7 @@ python assays/mice/pupil/track_pupil.py path/to/pupil_folder --workers 2 --skip-
 python assays/mice/pupil/track_pupil.py path/to/pupil_folder --no-video --workers 2
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

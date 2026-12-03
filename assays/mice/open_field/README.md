@@ -41,7 +41,7 @@ python assays/mice/open_field/concat_openfield_chunks.py path/to/session_folder
 python assays/mice/open_field/track_openfield.py path/to/session_folder/OpenField_concatenated.mp4
 ```
 
-Key `track_openfield.py` flags: `--no-video`, `--from-csv`, `--calibrate-only`, `--skip-existing`, `--workers`, `--spotcheck-dir`, `--gui`, `--no-gui`.
+Key `track_openfield.py` flags: `--cache-dir`, `--no-video`, `--from-csv`, `--calibrate-only`, `--skip-existing`, `--workers`, `--spotcheck-dir`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

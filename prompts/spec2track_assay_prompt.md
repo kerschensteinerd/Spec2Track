@@ -60,7 +60,7 @@ Copy the template below into `assays/<species>/<your_assay>/spec.md`, fill in th
 ## Visual Review & Feedback Loop
 
 - **Option A — [`review_tracked_video.py`](../utils/review_tracked_video.py) export bundle (recommended):**
-  Flag problem intervals in the QC reviewer, export `<stem>_feedback.md` + `<stem>_feedback_frames/`, and pass them back with:
+  Flag problem intervals in the `Video Review` tab or intermediate pipeline operations in the `Pipeline Stages` tab (using `--inspect-stages` `_stages.json` bundles or automatic `_tracking_cache/` fallback), export a unified `<stem>_feedback.md` + `<stem>_feedback_frames/`, and pass them back with:
   > *Review `<stem>_feedback.md` and the attached crops, inspect those frames in the raw video, fix the underlying logic (not a frame-specific hack), re-run all development videos, and verify both the fixed frames and unaffected regression clips.*
 - **Option B — Quick timestamped note:**
   ```markdown

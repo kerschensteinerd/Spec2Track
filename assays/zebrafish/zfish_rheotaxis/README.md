@@ -47,7 +47,7 @@ python assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/video.a
 python assays/zebrafish/zfish_rheotaxis/track_zfish_rheotaxis.py path/to/video.avi --from-csv
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride` (default `4`), `--video-fps` (default `50`), `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride` (default `4`), `--video-fps` (default `50`), `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

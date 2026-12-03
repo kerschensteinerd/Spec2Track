@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import math
 import os
 import queue
@@ -1950,6 +1951,247 @@ def render_tracked_video(
 # Per-Video Orchestration & CLI Entrypoint
 # =============================================================================
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 960) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:85], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:105], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    video_path: Path,
+    c_dir: Path,
+    mp4_path: Path,
+    csv_path: Path,
+    cal: SessionCalibration,
+    df: pd.DataFrame,
+    df_arrays: Dict[str, np.ndarray],
+    cal_png: Path,
+    spot_png: Path,
+    trace_png: Path,
+    inspect_spec: str,
+    tag: str,
+) -> Path:
+    """Export sequential pipeline stage visualizations and <stem>_stages.json manifest."""
+    stem = video_path.stem
+    c_dir.mkdir(parents=True, exist_ok=True)
+    st_dir = c_dir / f"{stem}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    is_vis = df_arrays["is_vis"]
+    is_on = df_arrays["is_on"]
+    diam = df_arrays["diam"]
+    rmse = df_arrays["rmse"]
+    n = len(df)
+    vis_diam = diam[is_vis]
+    diam_lo = float(np.percentile(vis_diam, 2)) if vis_diam.size > 0 else 40.0
+    diam_hi = float(np.percentile(vis_diam, 98)) if vis_diam.size > 0 else 180.0
+
+    auto_cands: List[int] = []
+    off_vis = np.where(is_vis & (~is_on) & np.isfinite(diam))[0]
+    on_vis = np.where(is_vis & is_on & np.isfinite(diam))[0]
+    if len(off_vis) > 0:
+        auto_cands.append(int(off_vis[int(np.argmax(diam[off_vis]))]))
+        auto_cands.append(int(off_vis[len(off_vis) // 2]))
+    if len(on_vis) > 0:
+        auto_cands.append(int(on_vis[int(np.argmin(diam[on_vis]))]))
+        auto_cands.append(int(on_vis[len(on_vis) // 2]))
+    trans = np.where(is_on[1:] != is_on[:-1])[0]
+    if len(trans) > 0:
+        auto_cands.append(int(trans[0]))
+    blk_idx = np.where(~is_vis)[0]
+    if len(blk_idx) > 0:
+        auto_cands.append(int(blk_idx[len(blk_idx) // 2]))
+    fin_rmse = np.where(np.isfinite(rmse) & is_vis, rmse, -1.0)
+    if float(fin_rmse.max()) > 0:
+        auto_cands.append(int(np.argmax(fin_rmse)))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n, auto_cands, default_count=8)
+
+    rh = cal.y1 - cal.y0
+    rw = cal.x1 - cal.x0
+    yy, xx = np.ogrid[:rh, :rw]
+    lcx = cal.eye_cx - cal.x0
+    lcy = cal.eye_cy - cal.y0
+    inner_disk = ((xx - lcx) ** 2 + (yy - lcy) ** 2) <= (0.85 * cal.eye_roi_r) ** 2
+
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_input": {},
+        "glint_inpaint": {},
+        "pupil_threshold_mask": {},
+        "ransac_ellipse_fit": {},
+        "blink_guard_output": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in stage_imgs}
+
+    py0, py1, px0, px1 = cal.bg_patch_box
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            fk = str(t)
+            gray = frame[:, :, 0] if frame.ndim == 3 else frame
+            vis_bgr = frame.copy() if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+            st_lbl = "visible" if is_vis[t] else "blink"
+            l_lbl = "ON" if is_on[t] else "OFF"
+
+            # 1. Raw input + Eye ROI & BG patch box
+            raw_vis = vis_bgr.copy()
+            cv2.circle(raw_vis, (int(round(cal.eye_cx)), int(round(cal.eye_cy))), int(round(cal.eye_roi_r)), (0, 220, 140), 1, cv2.LINE_AA)
+            cv2.rectangle(raw_vis, (px0, py0), (px1 - 1, py1 - 1), (0, 220, 255) if is_on[t] else (160, 160, 60), 2)
+            raw_p = st_dir / f"raw_input_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(raw_vis, f"1. Raw Eye Frame & Stimulus Patch | f={t}", f"t={df_arrays['time_s'][t]:.2f}s | light={l_lbl} | state={st_lbl}"))
+            stage_imgs["raw_input"][fk] = f"{stem}_stages/{raw_p.name}"
+            stage_metrics["raw_input"][fk] = {"time_s": round(float(df_arrays["time_s"][t]), 3), "visible_light": l_lbl, "tracking_state": st_lbl}
+
+            # Intermediate ROI photometric normalization & glint detection
+            roi_u8 = gray[cal.y0 : cal.y1, cal.x0 : cal.x1]
+            outer_vals = gray[::4, ::4][cal.outer_mask_sub]
+            cur_p75 = float(np.percentile(outer_vals, 75))
+            gain = cal.ref_outer_p75 / max(cur_p75, 1.0)
+            gn = np.clip(roi_u8.astype(np.float32) * gain, 0.0, 255.0)
+            gn_sm = cv2.GaussianBlur(gn, (5, 5), 1.2)
+            gmask, glint_dil = detect_glints(roi_u8, gn)
+            disk_vals = gn_sm[inner_disk]
+            cp_raw = float(np.percentile(disk_vals, 2))
+            pupil_ref, t_coarse = _estimate_pupil_threshold(disk_vals, cp_raw, cal)
+            gn_fill = selective_glint_fill(gn_sm, glint_dil, dark_fill_limit=t_coarse + 5.0)
+
+            # 3. Corneal Glints -> Selective Glint Inpaint (side-by-side ROI)
+            left_gl = cv2.cvtColor(np.clip(gn, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            g_cnts, _ = cv2.findContours(glint_dil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(left_gl, g_cnts, -1, (0, 60, 255), 1)
+            right_fill = cv2.cvtColor(np.clip(gn_fill, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            cv2.putText(left_gl, "Norm ROI + Glints", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 220, 255), 1, cv2.LINE_AA)
+            cv2.putText(right_fill, "Selective Glint Fill", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 160), 1, cv2.LINE_AA)
+            gl_pair = np.hstack([left_gl, right_fill])
+            gl_p = st_dir / f"glint_inpaint_s{t:06d}.png"
+            cv2.imwrite(str(gl_p), _stage_banner(gl_pair, f"3. Corneal Glint Detection & Selective Fill | f={t}", f"gain={gain:.3f} | glint_px={int((gmask > 0).sum())}"))
+            stage_imgs["glint_inpaint"][fk] = f"{stem}_stages/{gl_p.name}"
+            stage_metrics["glint_inpaint"][fk] = {"gain": round(gain, 3), "glint_px": int((gmask > 0).sum())}
+
+            # 4. Adaptive dark pupil threshold mask inside inner_disk
+            dark_bin = ((gn_fill < t_coarse) & inner_disk).astype(np.uint8)
+            dark_bin = cv2.morphologyEx(dark_bin, cv2.MORPH_OPEN, K_OPEN5)
+            dark_bin = cv2.morphologyEx(dark_bin, cv2.MORPH_CLOSE, K_CLOSE7)
+            mask_vis = cv2.cvtColor(np.clip(gn_fill, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            tint = mask_vis.copy()
+            tint[dark_bin > 0] = (40, 210, 60)
+            mask_vis = cv2.addWeighted(tint, 0.38, mask_vis, 0.62, 0.0)
+            c_db, _ = cv2.findContours(dark_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(mask_vis, c_db, -1, (0, 255, 120), 2)
+            cv2.circle(mask_vis, (int(round(lcx)), int(round(lcy))), int(round(0.85 * cal.eye_roi_r)), (255, 190, 40), 1, cv2.LINE_AA)
+            pm_p = st_dir / f"pupil_threshold_mask_s{t:06d}.png"
+            cv2.imwrite(str(pm_p), _stage_banner(mask_vis, f"4. Adaptive Dark-Pupil Threshold Mask | f={t}", f"t_coarse={t_coarse:.1f} | pupil_ref={pupil_ref:.1f} | mask_px={int(dark_bin.sum())}"))
+            stage_imgs["pupil_threshold_mask"][fk] = f"{stem}_stages/{pm_p.name}"
+            stage_metrics["pupil_threshold_mask"][fk] = {"t_coarse": round(t_coarse, 2), "mask_px": int(dark_bin.sum())}
+
+            # 5. RANSAC Ellipse Fit on full frame ROI
+            ell, raw_rmse, reason = fit_pupil_frame(gray, cal)
+            fit_vis = vis_bgr.copy()[cal.y0 : cal.y1, cal.x0 : cal.x1]
+            if ell is not None:
+                (ecx, ecy), (ew, eh), eang = ell
+                cv2.ellipse(fit_vis, ((ecx - cal.x0, ecy - cal.y0), (ew, eh), eang), (0, 255, 255), 2, cv2.LINE_AA)
+                cv2.drawMarker(fit_vis, (int(round(ecx - cal.x0)), int(round(ecy - cal.y0))), (0, 255, 255), cv2.MARKER_CROSS, 10, 1)
+            else:
+                cv2.putText(fit_vis, f"REJECTED: {reason}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (40, 80, 255), 2, cv2.LINE_AA)
+            rf_p = st_dir / f"ransac_ellipse_fit_s{t:06d}.png"
+            rmse_txt = f"{raw_rmse:.2f}px" if np.isfinite(raw_rmse) else "N/A"
+            cv2.imwrite(str(rf_p), _stage_banner(fit_vis, f"5. Raw Glint-Excluded RANSAC Ellipse Fit | f={t}", f"reason={reason} | raw_rmse={rmse_txt}"))
+            stage_imgs["ransac_ellipse_fit"][fk] = f"{stem}_stages/{rf_p.name}"
+            stage_metrics["ransac_ellipse_fit"][fk] = {"reason": reason, "raw_rmse_px": None if not np.isfinite(raw_rmse) else round(raw_rmse, 3)}
+
+            # 6. Blink guard + smoothed final output
+            out_vis = draw_frame_overlay(frame, t, cal, df_arrays, diam_lo, diam_hi)
+            bg_p = st_dir / f"blink_guard_output_s{t:06d}.png"
+            d_txt = f"{diam[t]:.1f}px" if np.isfinite(diam[t]) else "NaN (blink)"
+            cv2.imwrite(str(bg_p), _stage_banner(out_vis, f"6. Blink Guard & Smoothed Final Overlay | f={t}", f"diam={d_txt} | state={st_lbl} | light={l_lbl}"))
+            stage_imgs["blink_guard_output"][fk] = f"{stem}_stages/{bg_p.name}"
+            stage_metrics["blink_guard_output"][fk] = {
+                "pupil_diam_px": None if not np.isfinite(diam[t]) else round(float(diam[t]), 2),
+                "tracking_state": st_lbl,
+                "visible_light": l_lbl,
+            }
+    finally:
+        cap.release()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "pupil",
+        "script": str(Path(__file__).resolve()),
+        "video": str(video_path.resolve()),
+        "tracked_video": str(mp4_path.resolve()) if mp4_path.is_file() else None,
+        "csv_path": str(csv_path.resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_input", "title": "Raw Frame & ROI/BG Box", "category": "input_sync", "description": "Source IR eye frame overlaid with eye ROI and stimulus brightness patch.", "scope": "frame", "images": stage_imgs["raw_input"], "metrics": stage_metrics["raw_input"]},
+            {"id": "eye_roi_calibration", "title": "Eye ROI & Stimulus Calibration", "category": "calibration", "description": "Auto-detected eye center/radius, dark pupil threshold band, and smooth background patch.", "scope": "session", "image": cal_png.name, "metrics": {"eye_roi_r": round(float(cal.eye_roi_r), 1), "bg_patch": cal.bg_patch_name}},
+            {"id": "glint_inpaint", "title": "Glint Mask & Selective Fill", "category": "detection", "description": "Corneal IR glint detection and selective dark-limit inpainting inside eye ROI.", "scope": "frame", "images": stage_imgs["glint_inpaint"], "metrics": stage_metrics["glint_inpaint"]},
+            {"id": "pupil_threshold_mask", "title": "Adaptive Dark Pupil Mask", "category": "detection", "description": "Contrast-normalized dark-core thresholding inside circular eye disk.", "scope": "frame", "images": stage_imgs["pupil_threshold_mask"], "metrics": stage_metrics["pupil_threshold_mask"]},
+            {"id": "ransac_ellipse_fit", "title": "Glint-Excluded Ellipse Fit", "category": "anatomy", "description": "Radial-gradient boundary rays + RANSAC least-squares ellipse fit before temporal guard.", "scope": "frame", "images": stage_imgs["ransac_ellipse_fit"], "metrics": stage_metrics["ransac_ellipse_fit"]},
+            {"id": "blink_guard_output", "title": "Blink Guard & Final Overlay", "category": "temporal", "description": "Non-interpolated blink masking, outlier guard, smoothed ellipse & sparkline HUD.", "scope": "frame", "images": stage_imgs["blink_guard_output"], "metrics": stage_metrics["blink_guard_output"]},
+            {"id": "spotcheck_qc", "title": "16-Frame Spotcheck Grid", "category": "qa", "description": "Stratified grid covering light steps, dilated/constricted peaks, and blinks.", "scope": "session", "image": spot_png.name},
+            {"id": "trace_qc", "title": "Full-Session Trace QC", "category": "qa", "description": "Pupil diameter, stimulus delta brightness, fit RMSE, and blink events.", "scope": "session", "image": trace_png.name},
+        ],
+    }
+    manifest_path = c_dir / f"{stem}_stages.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[{tag}] Saved stage bundle -> {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_one_video(
     video_path: Path,
     output_dir: Optional[Path],
@@ -1958,6 +2200,7 @@ def process_one_video(
     no_video: bool,
     from_csv: bool,
     skip_existing: bool,
+    inspect_stages: Optional[str] = None,
 ) -> str:
     """Run full calibration, tracking, QC export, and optional movie rendering for one video."""
     tag = video_path.stem
@@ -1971,11 +2214,13 @@ def process_one_video(
     cal_png = c_dir / f"{tag}_cal_overlay.png"
     spot_png = c_dir / f"{tag}_spotcheck.png"
     trace_png = c_dir / f"{tag}_trace_qc.png"
+    stages_json = c_dir / f"{tag}_stages.json"
 
     if skip_existing and not calibrate_only:
         csv_ok = csv_path.is_file()
         mp4_ok = no_video or mp4_path.is_file()
-        if csv_ok and mp4_ok:
+        st_ok = (inspect_stages is None) or stages_json.is_file()
+        if csv_ok and mp4_ok and st_ok:
             print(f"[{tag}] Outputs already exist; skipping (--skip-existing).")
             return tag
 
@@ -2067,6 +2312,22 @@ def process_one_video(
     if not no_video:
         render_tracked_video(video_path, mp4_path, cal, df_arrays, tag)
 
+    if inspect_stages is not None:
+        export_stage_bundle(
+            video_path=video_path,
+            c_dir=c_dir,
+            mp4_path=mp4_path,
+            csv_path=csv_path,
+            cal=cal,
+            df=df,
+            df_arrays=df_arrays,
+            cal_png=cal_png,
+            spot_png=spot_png,
+            trace_png=trace_png,
+            inspect_spec=inspect_stages,
+            tag=tag,
+        )
+
     return tag
 
 
@@ -2107,6 +2368,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--from-csv", action="store_true", help="Reload existing *_tracked.csv and render MP4 + QC")
     parser.add_argument("--skip-existing", action="store_true", help="Skip videos whose CSV (and MP4) already exist")
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -2717,6 +2985,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 no_video=args.no_video,
                 from_csv=args.from_csv,
                 skip_existing=args.skip_existing,
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} workers...")
@@ -2731,6 +3000,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     args.no_video,
                     args.from_csv,
                     args.skip_existing,
+                    args.inspect_stages,
                 )
                 for vp in videos
             ]

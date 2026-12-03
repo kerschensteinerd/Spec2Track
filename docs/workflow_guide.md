@@ -44,11 +44,19 @@ Provide `spec.md`, [`prompts/spec2track_development_protocol.md`](../prompts/spe
 
 ---
 
-## Step 4: Visual Review & Timestamped Feedback
+## Step 4: Visual Review & Timestamped / Stage-Targeted Feedback
 
-Even when quantitative metrics look clean, always inspect `_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`, and a few minutes of `_tracked.mp4`. You can open any `_tracked.mp4` in [`utils/review_tracked_video.py`](../utils/review_tracked_video.py) to scrub frame-by-frame, tag problematic frames, write session-wide observations, and export a structured `<stem>_feedback.md` report with an annotated contact sheet and cropped PNGs to feed directly back to the development agent:
+Even when quantitative metrics look clean, always inspect `_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`, and a few minutes of `_tracked.mp4`. You can open any `_tracked.mp4` or `_stages.json` in [`utils/review_tracked_video.py`](../utils/review_tracked_video.py) to scrub frame-by-frame in the **Video Review** tab or step sequentially through intermediate operations (background models, floor masks, landmark detections, or custom `--inspect-stages` outputs) in the **Pipeline Stages** tab, tag problematic frames or pipeline steps, and export a unified `<stem>_feedback.md` report with annotated contact sheets and cropped PNGs to feed directly back to the development agent:
 
-> *In `video_B` around `00:18–00:20`, the tracker leaves the torso and follows its reflection on the right wall. Inspect those frames, fix the underlying floor-masking or outlier-rejection logic (do not hardcode frame numbers), re-run all development videos, and verify both the fixed frames and `00:04–00:07` in `video_A` to confirm no regression.*
+```bash
+# Optional: export sequential intermediate stage visuals without rewriting _tracked.mp4 (or use Run --inspect-stages… inside the GUI)
+python assays/<species>/<assay>/track_<assay>.py path/to/video.mp4 --no-video --inspect-stages auto
+
+# Launch dual-mode QC reviewer (Video Review + Pipeline Stages)
+python utils/review_tracked_video.py path/to/session_tracked.mp4
+```
+
+> *In `video_B` around `00:18–00:20`, the tracker leaves the torso and follows its reflection on the right wall (flagged at Stage `4. Floor Mask & Detection`). Inspect those frames, fix the underlying floor-masking or outlier-rejection logic (do not hardcode frame numbers), re-run all development videos, and verify both the fixed frames and `00:04–00:07` in `video_A` to confirm no regression.*
 
 ---
 
@@ -58,5 +66,5 @@ Once all development and regression clips pass visual and quantitative QC:
 
 1. **Freeze the bundle:** Save the final `track_<assay>.py`, any static calibration asset (e.g., `hbox_reference_bg.png`), `spec.md`, and `requirements.txt`.
 2. **Test fresh installation:** Run the frozen script on a reference video in a clean `venv` (`pip install -r requirements.txt`) with no LLM or network access.
-3. **Deploy at scale:** Process new experimental cohorts via the embedded GUI or `--no-gui --workers N --skip-existing`, keeping `_cal_overlay.png` and `_spotcheck.png` as lightweight per-session QC logs.
+3. **Deploy at scale:** Process new experimental cohorts via the embedded GUI or `--no-gui --workers N --skip-existing`, keeping `_cal_overlay.png` and `_spotcheck.png` as lightweight per-session QC logs; `--inspect-stages` remains available on frozen scripts for post-freeze inspection of intermediate operations without altering deterministic CSV outputs.
 4. **Optional post-hoc manual fixes:** If rare ambiguous frames still need manual adjustment in an already-tracked cohort, open `<stem>_tracked.mp4` and `<stem>_tracked.csv` in [`utils/edit_tracked_video.py`](../utils/edit_tracked_video.py) to click/trace replacements and save `<stem>_edited.csv` alongside an updated `<stem>_tracked.mp4`.

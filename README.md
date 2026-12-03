@@ -171,7 +171,7 @@ All ten assay pipelines below were developed from the specifications archived in
     </tr>
     <tr>
       <td align="left" valign="top"><a href="utils/review_tracked_video.py"><code>review_tracked_video.py</code></a></td>
-      <td align="left" valign="top">Assay-adaptive QC viewer for <code>*_tracked.mp4</code> videos with schema-detected quick tags, event jumpers, live telemetry, and <code>_feedback.md</code> + PNG contact-sheet export.</td>
+      <td align="left" valign="top">Dual-mode assay-adaptive QC reviewer: inspect final <code>*_tracked.mp4</code> overlays (<code>Video Review</code> tab: schema-detected quick tags, event jumpers, live telemetry) and sequential intermediate transformations (<code>Pipeline Stages</code> tab: schema-driven <code>_stages.json</code> manifests via <code>--inspect-stages</code> or automatic <code>_tracking_cache/</code> fallback with <code>Single Stage</code>, <code>Prev &rarr; Current</code>, and <code>All Stages Grid</code> views), exporting unified <code>_feedback.md</code> reports and PNG contact sheets.</td>
     </tr>
     <tr>
       <td align="left" valign="top"><a href="utils/edit_tracked_video.py"><code>edit_tracked_video.py</code></a></td>
@@ -228,12 +228,15 @@ python assays/mice/open_field/track_openfield.py path/to/OpenField_concatenated.
 
 # 3. Run calibration & _cal_overlay.png verification only
 python assays/mice/pole_descent/track_pole_descent.py path/to/video.mp4 --calibrate-only
+
+# 4. Export sequential intermediate pipeline-stage bundle (_stages.json + PNGs) for review_tracked_video.py
+python assays/mice/h_box/track_hbox.py path/to/video.avi --no-video --inspect-stages auto
 ```
 
 ### Typical Outputs per Video
 1. **`<stem>_tracked.csv`** — Frame-indexed calibrated coordinates, kinematic/stimulus columns, and explicit `tracking_state` (`visible`, `occluded`, `blink`, `not_present`/`absent`).
 2. **`<stem>_tracked.mp4`** — Synchronized verification video (raw footage paired with a distortion-corrected schematic or direct overlay, fading trajectory trail, and live HUD).
-3. **`_tracking_cache/`** — Lightweight QC images (`_cal_overlay.png`, `_spotcheck.png`, and where applicable `_trace_qc.png`) for rapid visual inspection.
+3. **`_tracking_cache/`** — Lightweight QC images (`_cal_overlay.png`, `_spotcheck.png`, and where applicable `_trace_qc.png`) for rapid visual inspection, plus optional `<stem>_stages.json` + `<stem>_stages/` intermediate stage bundles generated via `--inspect-stages` (supported across all 10 frozen trackers).
 
 ---
 
@@ -242,7 +245,7 @@ python assays/mice/pole_descent/track_pole_descent.py path/to/video.mp4 --calibr
 1. **Copy the specification template:** Duplicate [`prompts/spec2track_assay_prompt.md`](prompts/spec2track_assay_prompt.md) into `assays/<species>/<new_assay>/spec.md`.
 2. **Describe geometry & edge cases:** Specify biological readouts, raw-input/held-out splits, anatomical/optical cues, coordinate/angular conventions, distractors, and `NaN`-vs.-inferred state policies.
 3. **Run the agentic synthesis loop:** Provide `spec.md`, the fixed [`prompts/spec2track_development_protocol.md`](prompts/spec2track_development_protocol.md), and development videos to a multimodal, code-executing LLM to inspect sample frames, generate the standalone Python tracker, and self-verify `_cal_overlay.png`, `_spotcheck.png`, `_trace_qc.png`, and session-wide QC checks.
-4. **Review, iterate & freeze:** Inspect overlays (optionally exporting structured `<stem>_feedback.md` + PNG contact sheets with [`utils/review_tracked_video.py`](utils/review_tracked_video.py)), confirm zero regressions on previous clips, freeze the final script for offline deployment, and optionally apply rare post-hoc manual fixes via [`utils/edit_tracked_video.py`](utils/edit_tracked_video.py).
+4. **Review, iterate & freeze:** Inspect both final overlays and sequential intermediate pipeline stages (exporting unified `<stem>_feedback.md` + PNG contact sheets with [`utils/review_tracked_video.py`](utils/review_tracked_video.py)), confirm zero regressions on previous clips, freeze the final script for offline deployment, and optionally apply rare post-hoc manual fixes via [`utils/edit_tracked_video.py`](utils/edit_tracked_video.py).
 
 ---
 
@@ -279,7 +282,7 @@ Spec2Track/
 ├── utils/
 │   ├── README.md
 │   ├── convert_avi_to_mp4.py             # Verified batch AVI -> H.264 MP4 converter
-│   ├── review_tracked_video.py           # Assay-adaptive QC reviewer & .md/PNG exporter
+│   ├── review_tracked_video.py           # Assay-adaptive video & pipeline-stage QC reviewer + .md/PNG exporter
 │   └── edit_tracked_video.py             # Behavior-adaptive manual CSV/MP4 trajectory & tail editor
 ├── benchmark/
 │   ├── README.md                         # Three-tier DLC/SLEAP + human validation workflow

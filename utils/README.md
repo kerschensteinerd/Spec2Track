@@ -18,14 +18,21 @@ python utils/convert_avi_to_mp4.py path/to/recordings --workers 2 --skip-existin
 
 ---
 
-## 2. [`review_tracked_video.py`](review_tracked_video.py) — Tracked-Video QC Reviewer & Feedback Exporter
-Interactive `tkinter` viewer for inspecting any `*_tracked.mp4` verification video during Phase 1 assay development or routine cohort checks, automatically adapting its UI options to the detected behavioral assay and tracked structures (`zfish_larval_okr_tail`, `zfish_adult_okr`, `zfish_rheotaxis`, `pupil`, `predation` [mouse/dunnart], `looming`, `pole_descent`, `h_box`, `open_field`, or auto-detected custom schemas).
-- **Features:** Auto-detects assay preset, tracked structures, dynamic quick tags (with custom `+` tags), prioritized telemetry readouts, and assay-specific event jump lists (`Sync Flash`, `Struggle / Blur`, `Tail Flick`, `Water Flow Change`, `Blink`, `Close Approach`, `Stimulus Onset`, `Zone Change`, etc.), alongside manual assay-preset override, frame-accurate scrubbing (`Space`, `Left`/`Right`, `Shift+Arrow`, `M`), per-frame/session notes, and structured `<stem>_feedback.md` + `<stem>_feedback_frames/` PNG/contact-sheet export.
+## 2. [`review_tracked_video.py`](review_tracked_video.py) — Tracked-Video & Pipeline Stage QC Reviewer
+Interactive `tkinter` viewer for inspecting both final `*_tracked.mp4` overlays (`Video Review` tab) and sequential intermediate computer-vision stages (`Pipeline Stages` tab) during Phase 1 assay development or routine cohort checks, automatically adapting to any behavioral assay (`zfish_larval_okr_tail`, `zfish_adult_okr`, `zfish_rheotaxis`, `pupil`, `predation` [mouse/dunnart], `looming`, `pole_descent`, `h_box`, `open_field`, or custom schemas).
+- **Features:**
+  - **Video Review Tab:** Auto-detects assay preset, tracked structures, dynamic quick tags (with custom `+` tags), prioritized telemetry readouts, and assay-specific event jump lists (`Sync Flash`, `Struggle / Blur`, `Tail Flick`, `Water Flow Change`, `Blink`, `Close Approach`, `Stimulus Onset`, `Zone Change`, etc.), alongside manual preset override and frame-accurate scrubbing (`Space`, `Left`/`Right`, `Shift+Arrow`, `M`).
+  - **Pipeline Stages Tab:** Reads any optional schema-driven `<stem>_stages.json` bundle generated via `--inspect-stages` (natively supported as `none` / `auto` / frame list across all 10 canonical trackers in `assays/`, and supporting arbitrary user-defined stages and orderings) or automatically falls back to existing `_tracking_cache/` artifacts (`_cal_overlay.png`, backgrounds, `_spotcheck.png`, `_trace_qc.png`) plus synchronized raw/tracked frames for older or custom third-party scripts. Includes an adaptive numbered stepper, `Single Stage` / `Prev → Current` / clickable `All Stages Grid` views, `100%`–`300%` pan/zoom, live stage metrics, stage-targeted feedback tags/notes, and optional in-app `Run --inspect-stages…` capture.
+  - **Unified Export & Reload:** Exports marked video frames and stage-targeted notes together into a single agent-ready `<stem>_feedback.md` report + `<stem>_feedback_frames/` PNGs and contact sheets (`contact_sheet.png`, `stage_contact_sheet.png`), reloadable directly via `Load Feedback…`.
 
 ```bash
-# Launch file picker GUI or open a tracked video directly
+# Optional: generate a sequential stage bundle for any canonical tracker (or click Run --inspect-stages… in the GUI)
+python assays/mice/h_box/track_hbox.py path/to/session.avi --no-video --inspect-stages auto
+
+# Launch file picker GUI or open a tracked video / stage bundle / feedback report directly
 python utils/review_tracked_video.py
 python utils/review_tracked_video.py path/to/session_tracked.mp4
+python utils/review_tracked_video.py path/to/_tracking_cache/session_stages.json
 ```
 
 ---

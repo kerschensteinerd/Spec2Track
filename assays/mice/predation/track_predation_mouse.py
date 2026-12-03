@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import math
 import os
 import queue
@@ -2395,6 +2396,306 @@ def run_audit(df: pd.DataFrame, calib: CalibrationData) -> None:
 # Step 5: Per-Video Pipeline Driver
 # =============================================================================
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 960) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:85], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:105], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    video_path: Path,
+    c_base: Path,
+    mp4_path: Path,
+    csv_path: Path,
+    calib: CalibrationData,
+    bg_p95: np.ndarray,
+    df: pd.DataFrame,
+    cal_png: Path,
+    spot_png: Path,
+    trace_png: Path,
+    p1: Optional[Pass1Data],
+    inspect_spec: str,
+) -> Path:
+    """Export sequential pipeline stage visualizations and <stem>_stages.json manifest."""
+    stem = video_path.stem
+    c_base.mkdir(parents=True, exist_ok=True)
+    st_dir = c_base / f"{stem}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(df)
+    mx_arr = df["mouse_x_cm"].to_numpy(dtype=np.float64)
+    my_arr = df["mouse_y_cm"].to_numpy(dtype=np.float64)
+    mnx_arr = df["mouse_nose_x_cm"].to_numpy(dtype=np.float64)
+    mny_arr = df["mouse_nose_y_cm"].to_numpy(dtype=np.float64)
+    mhdg_arr = df["mouse_heading_deg"].to_numpy(dtype=np.float64)
+    mspd_arr = df["mouse_speed_cm_s"].to_numpy(dtype=np.float64)
+    cx_arr = df["cricket_x_cm"].to_numpy(dtype=np.float64)
+    cy_arr = df["cricket_y_cm"].to_numpy(dtype=np.float64)
+    cspd_arr = df["cricket_speed_cm_s"].to_numpy(dtype=np.float64)
+    cst_arr = df["cricket_tracking_state"].astype(str).to_numpy()
+    dist_arr = df["mouse_cricket_dist_cm"].to_numpy(dtype=np.float64)
+    bearing_arr = df["heading_rel_cricket_deg"].to_numpy(dtype=np.float64)
+
+    auto_cands: List[int] = [0]
+    vis_c = np.where(cst_arr == "visible")[0]
+    if len(vis_c) > 0:
+        d_fin = np.where(np.isfinite(dist_arr), dist_arr, np.inf)
+        auto_cands.append(int(vis_c[0]))
+        auto_cands.append(int(np.nanargmax(np.where(np.isfinite(dist_arr), dist_arr, -1.0))))
+        if np.any(np.isfinite(d_fin)):
+            auto_cands.append(int(np.argmin(d_fin)))
+    for st_name in ("occluded_by_mouse", "interpolated"):
+        s_idx = np.where(cst_arr == st_name)[0]
+        if len(s_idx) > 0:
+            auto_cands.append(int(s_idx[len(s_idx) // 2]))
+    if np.any(np.isfinite(mspd_arr)):
+        auto_cands.append(int(np.nanargmax(np.where(np.isfinite(mspd_arr), mspd_arr, -1.0))))
+    if np.any(np.isfinite(cspd_arr)):
+        auto_cands.append(int(np.nanargmax(np.where(np.isfinite(cspd_arr), cspd_arr, -1.0))))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n, auto_cands, default_count=8)
+
+    # 3. Background + floor & mouse_floor masks
+    bg_vis = cv2.cvtColor(bg_p95, cv2.COLOR_GRAY2BGR)
+    c_vf, _ = cv2.findContours(calib.valid_floor_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    c_mf, _ = cv2.findContours(calib.mouse_floor_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(bg_vis, c_mf, -1, (220, 120, 40), 2)
+    cv2.drawContours(bg_vis, c_vf, -1, (60, 230, 120), 2)
+    bg_path = st_dir / "background_p95.png"
+    cv2.imwrite(str(bg_path), _stage_banner(bg_vis, "3. Reference Background (p95) & Floor Masks", f"green=valid_floor_mask | blue=mouse_floor_mask | px_per_cm={calib.px_per_cm:.1f}"))
+
+    px_cm = calib.px_per_cm
+    ys_f, xs_f = np.where(calib.mouse_floor_mask)
+    y0, y1 = max(0, int(ys_f.min()) - 2), min(calib.height, int(ys_f.max()) + 3)
+    x0, x1 = max(0, int(xs_f.min()) - 2), min(calib.width, int(xs_f.max()) + 3)
+    valid_roi = calib.valid_floor_mask[y0:y1, x0:x1]
+    mouse_roi = calib.mouse_floor_mask[y0:y1, x0:x1]
+    bg_roi = bg_p95[y0:y1, x0:x1]
+
+    sub_mask = calib.inner_floor_mask[y0:y1:3, x0:x1:3]
+    in_ys_s, in_xs_s = np.where(sub_mask)
+    in_ys, in_xs = in_ys_s * 3 + y0, in_xs_s * 3 + x0
+    ref_vals = bg_p95[in_ys, in_xs]
+    ref_p85 = float(np.percentile(ref_vals, 85)) if len(ref_vals) > 20 else 170.0
+    p85_rank = 0.85 * len(in_ys)
+    ramp = np.arange(256, dtype=np.float32)
+
+    k_body_open = _ell_kernel(_odd_int(0.75 * px_cm, minimum=3))
+    k_c_close = _ell_kernel(3)
+    k_3_ell = _ell_kernel(3)
+
+    renderer = PredationRenderer(calib)
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_input": {},
+        "mouse_fg_mask": {},
+        "mouse_anatomy_nose": {},
+        "predator_masked_cricket": {},
+        "joint_viterbi_output": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in stage_imgs}
+
+    ax0, ay0, ax1, ay1 = calib.active_bbox
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            fk = str(t)
+            cur_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+            # 1. Raw input
+            raw_vis = frame.copy()
+            cv2.rectangle(raw_vis, (ax0, ay0), (ax1, ay1), (80, 210, 120), 1)
+            raw_p = st_dir / f"raw_input_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(raw_vis, f"1. Raw Input Frame | f={t}", f"t={t/calib.fps:.2f}s | cricket_state={cst_arr[t]} | dist={dist_arr[t]:.1f}cm"))
+            stage_imgs["raw_input"][fk] = f"{stem}_stages/{raw_p.name}"
+            stage_metrics["raw_input"][fk] = {"time_s": round(t / calib.fps, 3), "cricket_state": cst_arr[t]}
+
+            # LUT-normalized diff inside mouse_roi
+            vals = cur_gray[in_ys, in_xs]
+            if len(vals) >= 20:
+                cdf = np.cumsum(np.bincount(vals, minlength=256))
+                cur_p85 = float(np.searchsorted(cdf, p85_rank))
+                gain = float(np.clip(cur_p85 / max(ref_p85, 1.0), 0.80, 1.25))
+                scaled_bg = cv2.LUT(bg_roi, np.clip(ramp * gain + 0.5, 0.0, 255.0).astype(np.uint8))
+            else:
+                scaled_bg = bg_roi
+            cur_roi = cur_gray[y0:y1, x0:x1]
+            diff_roi = cv2.subtract(scaled_bg, cur_roi)
+
+            body_mask = np.zeros_like(diff_roi, dtype=np.uint8)
+            body_mask[mouse_roi & (diff_roi > 45) & (cur_roi < 95)] = 255
+            body_mask = cv2.morphologyEx(body_mask, cv2.MORPH_OPEN, k_body_open)
+
+            # 4. Mouse foreground mask
+            heat_m = cv2.applyColorMap(np.clip(np.where(mouse_roi, diff_roi, 0).astype(np.float32) * 2.1, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            mfg_vis = frame.copy()
+            mfg_vis[y0:y1, x0:x1] = cv2.addWeighted(frame[y0:y1, x0:x1], 0.35, heat_m, 0.65, 0.0)
+            c_bm, _ = cv2.findContours(body_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(mfg_vis[y0:y1, x0:x1], c_bm, -1, (0, 255, 150), 2)
+            mfg_p = st_dir / f"mouse_fg_mask_s{t:06d}.png"
+            m_area = int((body_mask > 0).sum())
+            cv2.imwrite(str(mfg_p), _stage_banner(mfg_vis, f"4. Mouse Foreground Mask | f={t}", f"body_px={m_area} | diff_max={int(diff_roi[mouse_roi].max()) if np.any(mouse_roi) else 0}"))
+            stage_imgs["mouse_fg_mask"][fk] = f"{stem}_stages/{mfg_p.name}"
+            stage_metrics["mouse_fg_mask"][fk] = {"body_px": m_area}
+
+            # 5. Mouse Anatomy, Nose & Heading
+            pt_m = project_world_to_img(np.array([[mx_arr[t], my_arr[t]]]), calib.params, z_plane=MOUSE_Z_CM)[0]
+            pt_n = project_world_to_img(np.array([[mnx_arr[t], mny_arr[t]]]), calib.params, z_plane=MOUSE_Z_CM)[0]
+            ux, uy = int(round(pt_m[0])), int(round(pt_m[1]))
+            half_c = max(65, int(round(10.0 * px_cm)))
+            cx0, cx1 = max(0, ux - half_c), min(calib.width, ux + half_c)
+            cy0, cy1 = max(0, uy - half_c), min(calib.height, uy + half_c)
+            crop = frame[cy0:cy1, cx0:cx1].copy()
+            if cx1 > cx0 and cy1 > cy0:
+                if (y1 > cy0 and y0 < cy1) and (x1 > cx0 and x0 < cx1):
+                    oy0, oy1 = max(cy0, y0), min(cy1, y1)
+                    ox0, ox1 = max(cx0, x0), min(cx1, x1)
+                    c_sub, _ = cv2.findContours(body_mask[oy0 - y0 : oy1 - y0, ox0 - x0 : ox1 - x0], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    cv2.drawContours(crop[oy0 - cy0 : oy1 - cy0, ox0 - cx0 : ox1 - cx0], c_sub, -1, (0, 235, 140), 2)
+                hrad = math.radians(float(mhdg_arr[t]))
+                pt_h = project_world_to_img(np.array([[mx_arr[t] + 4.5 * math.cos(hrad), my_arr[t] + 4.5 * math.sin(hrad)]]), calib.params, z_plane=MOUSE_Z_CM)[0]
+                p0_c = (ux - cx0, uy - cy0)
+                p1_c = (int(round(pt_h[0])) - cx0, int(round(pt_h[1])) - cy0)
+                pn_c = (int(round(pt_n[0])) - cx0, int(round(pt_n[1])) - cy0)
+                cv2.circle(crop, p0_c, 5, (0, 255, 120), -1, cv2.LINE_AA)
+                cv2.arrowedLine(crop, p0_c, p1_c, (0, 235, 255), 2, cv2.LINE_AA, tipLength=0.32)
+                cv2.circle(crop, pn_c, 5, (255, 210, 40), -1, cv2.LINE_AA)
+                crop = cv2.resize(crop, (520, int(round(520 * crop.shape[0] / max(1, crop.shape[1])))), interpolation=cv2.INTER_NEAREST)
+            ana_p = st_dir / f"mouse_anatomy_nose_s{t:06d}.png"
+            sub_ana = f"mouse_hdg={mhdg_arr[t]:+.1f}deg | nose=({mnx_arr[t]:.1f},{mny_arr[t]:.1f})cm"
+            if p1 is not None and t < p1.n_frames and p1.m_n[t] > 0:
+                sub_ana += f" | head_conf={float(p1.m_head_conf[t, 0]):.2f} | tail_conf={float(p1.m_tail_conf[t, 0]):.2f}"
+            cv2.imwrite(str(ana_p), _stage_banner(crop, f"5. Mouse Torso, Nose & Heading Cues | f={t}", sub_ana, max_w=720))
+            stage_imgs["mouse_anatomy_nose"][fk] = f"{stem}_stages/{ana_p.name}"
+            stage_metrics["mouse_anatomy_nose"][fk] = {"heading_deg": round(float(mhdg_arr[t]), 2), "nose_x_cm": round(float(mnx_arr[t]), 2), "nose_y_cm": round(float(mny_arr[t]), 2)}
+
+            # 6. Hierarchical Predator-Masked Cricket Detection
+            fg_26 = ((diff_roi > 26) & mouse_roi).astype(np.uint8)
+            _, fg_lbl = cv2.connectedComponents(fg_26, connectivity=8)
+            nlab, labels, stats, _ = cv2.connectedComponentsWithStats(body_mask, connectivity=8)
+            mouse_excl = np.zeros_like(fg_26, dtype=bool)
+            for lab in range(1, nlab):
+                if int(stats[lab, cv2.CC_STAT_AREA]) >= max(80.0, 4.5 * calib.px2_per_cm2):
+                    bsub = labels == lab
+                    for fid in np.unique(fg_lbl[bsub]):
+                        if fid > 0:
+                            mouse_excl |= (fg_lbl == fid)
+            mouse_excl |= (cv2.dilate(body_mask, k_3_ell) > 0)
+            crick_fg = ((diff_roi > 24) & (~mouse_excl) & valid_roi).astype(np.uint8) * 255
+            crick_fg = cv2.morphologyEx(crick_fg, cv2.MORPH_CLOSE, k_c_close)
+
+            surv_diff = np.where(valid_roi & (~mouse_excl), diff_roi, 0).astype(np.uint8)
+            heat_c = cv2.applyColorMap(np.clip(surv_diff.astype(np.float32) * 3.0, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
+            crk_vis = frame.copy()
+            roi_crk = cv2.addWeighted(frame[y0:y1, x0:x1], 0.35, heat_c, 0.65, 0.0)
+            roi_crk[mouse_excl] = (roi_crk[mouse_excl].astype(np.float32) * 0.45 + np.array([110, 20, 120])).astype(np.uint8)
+            c_cf, _ = cv2.findContours(crick_fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(roi_crk, c_cf, -1, (0, 255, 255), 2)
+            crk_vis[y0:y1, x0:x1] = roi_crk
+            n_cc = 0
+            if p1 is not None and t < p1.n_frames:
+                n_cc = int(p1.c_n[t])
+                for ck in range(n_cc):
+                    if np.isfinite(p1.c_x[t, ck]) and np.isfinite(p1.c_y[t, ck]):
+                        cp_px = project_world_to_img(np.array([[float(p1.c_x[t, ck]), float(p1.c_y[t, ck])]]), calib.params, z_plane=CRICKET_Z_CM)[0]
+                        cv2.circle(crk_vis, (int(round(cp_px[0])), int(round(cp_px[1]))), 9 if ck == 0 else 6, (0, 220, 255) if ck == 0 else (255, 190, 60), 2, cv2.LINE_AA)
+            crk_p = st_dir / f"predator_masked_cricket_s{t:06d}.png"
+            cv2.imwrite(str(crk_p), _stage_banner(crk_vis, f"6. Predator-Masked Cricket Detection | f={t}", f"magenta=excluded_mouse | c_cands={n_cc} | cricket_state={cst_arr[t]}"))
+            stage_imgs["predator_masked_cricket"][fk] = f"{stem}_stages/{crk_p.name}"
+            stage_metrics["predator_masked_cricket"][fk] = {"cricket_cands": n_cc, "cricket_state": cst_arr[t]}
+
+            # 7. Joint Viterbi output
+            out_vis = renderer.render_frame(frame, t, df)
+            v_p = st_dir / f"joint_viterbi_output_s{t:06d}.png"
+            cv2.imwrite(str(v_p), _stage_banner(out_vis, f"7. Joint Viterbi & Occlusion Output | f={t}", f"dist={dist_arr[t]:.1f}cm | bearing={bearing_arr[t]:+.1f}deg | cricket={cst_arr[t]}"))
+            stage_imgs["joint_viterbi_output"][fk] = f"{stem}_stages/{v_p.name}"
+            stage_metrics["joint_viterbi_output"][fk] = {
+                "dist_cm": None if not np.isfinite(dist_arr[t]) else round(float(dist_arr[t]), 2),
+                "bearing_deg": None if not np.isfinite(bearing_arr[t]) else round(float(bearing_arr[t]), 2),
+                "cricket_state": cst_arr[t],
+            }
+    finally:
+        cap.release()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "predation",
+        "script": str(Path(__file__).resolve()),
+        "video": str(video_path.resolve()),
+        "tracked_video": str(mp4_path.resolve()) if mp4_path.is_file() else None,
+        "csv_path": str(csv_path.resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_input", "title": "Raw Input Frame", "category": "input_sync", "description": "Raw RGB frame with active viewport box.", "scope": "frame", "images": stage_imgs["raw_input"], "metrics": stage_metrics["raw_input"]},
+            {"id": "arena_calibration", "title": "3D Arena Calibration", "category": "calibration", "description": "Pinhole + radial distortion fit on 45x38 cm floor seams.", "scope": "session", "image": cal_png.name, "metrics": {"rmse_px": round(float(calib.rmse_px), 3), "px_per_cm": round(float(calib.px_per_cm), 2)}},
+            {"id": "background_p95", "title": "Background & Floor Masks", "category": "background", "description": "p95 background reference overlaid with floor and mouse_floor masks.", "scope": "session", "image": f"{stem}_stages/{bg_path.name}"},
+            {"id": "mouse_fg_mask", "title": "Mouse Foreground Mask", "category": "detection", "description": "LUT illumination-normalized difference inside mouse_floor_mask.", "scope": "frame", "images": stage_imgs["mouse_fg_mask"], "metrics": stage_metrics["mouse_fg_mask"]},
+            {"id": "mouse_anatomy_nose", "title": "Mouse Anatomy & Nose", "category": "anatomy", "description": "Zoomed mouse contour, distance-transform core, nose localization, and 360-deg heading.", "scope": "frame", "images": stage_imgs["mouse_anatomy_nose"], "metrics": stage_metrics["mouse_anatomy_nose"]},
+            {"id": "predator_masked_cricket", "title": "Predator-Masked Cricket", "category": "detection", "description": "Hierarchical subtraction removing predator mask before cricket detection.", "scope": "frame", "images": stage_imgs["predator_masked_cricket"], "metrics": stage_metrics["predator_masked_cricket"]},
+            {"id": "joint_viterbi_output", "title": "Joint Viterbi Output", "category": "temporal", "description": "Final mouse + cricket trajectories, head-occlusion state, and rectified schematic.", "scope": "frame", "images": stage_imgs["joint_viterbi_output"], "metrics": stage_metrics["joint_viterbi_output"]},
+            {"id": "spotcheck_qc", "title": "Spotcheck Montage", "category": "qa", "description": "Multi-frame predation spotcheck grid (approach, occlusion, pursuit).", "scope": "session", "image": spot_png.name},
+            {"id": "trace_qc", "title": "Full-Session Trace QC", "category": "qa", "description": "Mouse/cricket trajectories, distance, bearing, and speeds.", "scope": "session", "image": trace_png.name},
+        ],
+    }
+    manifest_path = c_base / f"{stem}_stages.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[Stages] Wrote {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_one_video(
     video_path: Path,
     output_dir: Optional[Path] = None,
@@ -2403,6 +2704,7 @@ def process_one_video(
     no_video: bool = False,
     from_csv: bool = False,
     skip_existing: bool = False,
+    inspect_stages: Optional[str] = None,
 ) -> str:
     """Run full calibration, tracking, CSV export, verification MP4, and QC plots for one video."""
     out_base = output_dir.resolve() if output_dir is not None else video_path.parent
@@ -2414,9 +2716,11 @@ def process_one_video(
     cal_png = c_base / f"{stem}_cal_overlay.png"
     spot_png = c_base / f"{stem}_spotcheck.png"
     trace_png = c_base / f"{stem}_trace_qc.png"
+    stages_json = c_base / f"{stem}_stages.json"
 
     if skip_existing and not calibrate_only:
-        if csv_path.is_file() and (no_video or mp4_path.is_file()):
+        st_ok = (inspect_stages is None) or stages_json.is_file()
+        if csv_path.is_file() and (no_video or mp4_path.is_file()) and st_ok:
             print(f"[Skip] Outputs already exist for {video_path.name}")
             return stem
 
@@ -2428,6 +2732,7 @@ def process_one_video(
     if calibrate_only:
         return stem
 
+    p1: Optional[Pass1Data] = None
     if from_csv and csv_path.is_file():
         df = pd.read_csv(csv_path)
     else:
@@ -2445,6 +2750,22 @@ def process_one_video(
 
     if not no_video:
         render_verification_video(video_path, mp4_path, calib, df)
+
+    if inspect_stages is not None:
+        export_stage_bundle(
+            video_path=video_path,
+            c_base=c_base,
+            mp4_path=mp4_path,
+            csv_path=csv_path,
+            calib=calib,
+            bg_p95=bg_p95,
+            df=df,
+            cal_png=cal_png,
+            spot_png=spot_png,
+            trace_png=trace_png,
+            p1=p1,
+            inspect_spec=inspect_stages,
+        )
 
     return stem
 
@@ -2471,6 +2792,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--from-csv", action="store_true", help="Reload existing *_tracked.csv and render MP4 + QC.")
     parser.add_argument("--skip-existing", action="store_true", help="Skip videos whose CSV (and MP4) already exist.")
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos.")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -3010,6 +3338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 no_video=args.no_video,
                 from_csv=args.from_csv,
                 skip_existing=args.skip_existing,
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} workers...")
@@ -3024,6 +3353,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     args.no_video,
                     args.from_csv,
                     args.skip_existing,
+                    args.inspect_stages,
                 )
                 for vp in videos
             ]

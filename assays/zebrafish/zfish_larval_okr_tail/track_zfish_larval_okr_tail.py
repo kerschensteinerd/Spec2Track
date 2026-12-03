@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import json
 import math
 import multiprocessing as mp
 import os
@@ -2394,6 +2395,234 @@ def run_audit(video_path: Path, calib: SessionCalibration, df: pd.DataFrame) -> 
     )
 
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 960) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:85], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:105], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    vid: Path,
+    c_root: Path,
+    mp4_path: Path,
+    csv_path: Path,
+    calib: SessionCalibration,
+    arr_canon: np.ndarray,
+    df: pd.DataFrame,
+    cal_path: Path,
+    spot_path: Path,
+    trace_path: Path,
+    inspect_spec: str,
+) -> Path:
+    """Export sequential pipeline stage visualizations and <stem>_stages.json manifest."""
+    stem = vid.stem
+    c_root.mkdir(parents=True, exist_ok=True)
+    st_dir = c_root / f"{stem}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    n, ch, cw = arr_canon.shape
+    st_arr = df["tracking_state"].astype(str).to_numpy()
+    tst_arr = df["tail_tracking_state"].astype(str).to_numpy()
+    t_tip = df["tail_tip_angle_deg"].to_numpy(dtype=np.float64)
+    conj = df["conjugate_eye_angle_deg"].to_numpy(dtype=np.float64)
+
+    auto_cands: List[int] = [0]
+    vis_idx = np.where((st_arr == "visible") & np.isfinite(t_tip))[0]
+    if len(vis_idx) > 0:
+        auto_cands.append(int(vis_idx[int(np.argmin(np.abs(t_tip[vis_idx])))]))
+        auto_cands.append(int(vis_idx[int(np.argmax(t_tip[vis_idx]))]))
+        auto_cands.append(int(vis_idx[int(np.argmin(t_tip[vis_idx]))]))
+        dc = np.abs(np.diff(conj, prepend=conj[0]))
+        dc[~np.isfinite(dc)] = -1.0
+        if float(dc.max()) > 0:
+            auto_cands.append(int(np.argmax(dc)))
+    for sp in ("partial", "occluded", "flash"):
+        s_idx = np.where((st_arr == sp) | (tst_arr == sp))[0]
+        if len(s_idx) > 0:
+            auto_cands.append(int(s_idx[len(s_idx) // 2]))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n, auto_cands, default_count=8)
+
+    iod = calib.iod_px
+    u0 = max(0, int(round(calib.head_x_c - 9.8 * iod)))
+    u1 = min(cw, int(round(calib.head_x_c + 0.5 * iod)))
+    v0 = max(0, int(round(calib.head_y_c - 2.2 * iod)))
+    v1 = min(ch, int(round(calib.head_y_c + 2.2 * iod)))
+    u_samples = np.arange(max(u0, int(round(calib.head_x_c - 8.8 * iod))), max(u0 + 2, int(round(calib.head_x_c - 1.2 * iod))), max(1.0, 0.10 * iod), dtype=np.float32)
+
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_canonical_sync": {},
+        "stabilized_tail_bg": {},
+        "tail_ridge_map": {},
+        "eye_rotation_fit": {},
+        "hybrid_tail_dp": {},
+        "tracked_overlay": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in stage_imgs}
+
+    cap = cv2.VideoCapture(str(vid))
+    h_raw, w_raw = None, None
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, raw_bgr = cap.read()
+            if not ok or raw_bgr is None:
+                continue
+            if raw_bgr.ndim == 2:
+                raw_bgr = cv2.cvtColor(raw_bgr, cv2.COLOR_GRAY2BGR)
+            h_raw, w_raw = raw_bgr.shape[:2]
+            fk = str(t)
+            st_lbl = st_arr[t]
+            ep_lbl = str(df["stim_epoch"].iat[t])
+            fl_lbl = str(df["sync_flash"].iat[t])
+
+            # 1. Canonical Frame + Sync
+            canon_bgr = cv2.cvtColor(arr_canon[t], cv2.COLOR_GRAY2BGR)
+            raw_p = st_dir / f"raw_canonical_sync_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(canon_bgr, f"1. Canonical Head-Right Frame & Sync | f={t}", f"t={df['time_s'].iat[t]:.2f}s | k_rot={calib.k_rot} | epoch={ep_lbl} | flash={fl_lbl}"))
+            stage_imgs["raw_canonical_sync"][fk] = f"{stem}_stages/{raw_p.name}"
+            stage_metrics["raw_canonical_sync"][fk] = {"epoch": ep_lbl, "sync_flash": fl_lbl, "state": st_lbl}
+
+            # 3. Rigidly stabilized frame vs bg_p92 inside tail corridor
+            dx_c, dy_c = float(calib.stage_dx_canon[t]), float(calib.stage_dy_canon[t])
+            M = np.array([[1.0, 0.0, -dx_c], [0.0, 1.0, -dy_c]], dtype=np.float32)
+            wfr = cv2.warpAffine(arr_canon[t], M, (cw, ch), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            gm = _illumination_match_to_ref(wfr, calib.med_stab, u0, u1, calib.head_y_c, iod)
+            cur_cor = cv2.cvtColor(np.clip(gm[v0:v1, u0:u1], 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            bg_cor = cv2.cvtColor(np.clip(calib.bg_p92[v0:v1, u0:u1], 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            cv2.putText(cur_cor, "Illum-Matched Stabilized", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 235, 255), 1, cv2.LINE_AA)
+            cv2.putText(bg_cor, "p92 Background Corridor", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 255, 160), 1, cv2.LINE_AA)
+            stb_pair = np.vstack([cur_cor, bg_cor])
+            stb_p = st_dir / f"stabilized_tail_bg_s{t:06d}.png"
+            cv2.imwrite(str(stb_p), _stage_banner(stb_pair, f"3. Rigid Drift Stabilization & Tail BG | f={t}", f"stage_dx={dx_c:+.2f}px, stage_dy={dy_c:+.2f}px"))
+            stage_imgs["stabilized_tail_bg"][fk] = f"{stem}_stages/{stb_p.name}"
+            stage_metrics["stabilized_tail_bg"][fk] = {"stage_dx_c": round(dx_c, 2), "stage_dy_c": round(dy_c, 2)}
+
+            # 4. Tail Ridge & Foreground Diff Map
+            fg_cor = np.clip(calib.bg_p92[v0:v1, u0:u1] - gm[v0:v1, u0:u1], 0.0, 255.0)
+            fg_heat = cv2.applyColorMap(np.clip(fg_cor * 2.6, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            sc_mat, _ = _compute_tapered_tail_score(gm, calib.bg_p92, calib.head_x_c, calib.head_y_c, iod, calib.session_tail_motion, u_samples, v0, v1)
+            sc_vis = cv2.resize(np.clip((sc_mat - sc_mat.min()) / max(1e-3, sc_mat.max() - sc_mat.min()) * 255.0, 0, 255).astype(np.uint8), (fg_heat.shape[1], fg_heat.shape[0]), interpolation=cv2.INTER_NEAREST)
+            sc_heat = cv2.applyColorMap(sc_vis, cv2.COLORMAP_INFERNO)
+            cv2.putText(fg_heat, "Corridor BG Diff", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(sc_heat, "Tapered Ridge Filter", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
+            rm_p = st_dir / f"tail_ridge_map_s{t:06d}.png"
+            cv2.imwrite(str(rm_p), _stage_banner(np.vstack([fg_heat, sc_heat]), f"4. Corridor BG Subtraction & Tapered Ridge | f={t}", f"tail_state={tst_arr[t]} | tip_ang={t_tip[t]:+.1f}deg"))
+            stage_imgs["tail_ridge_map"][fk] = f"{stem}_stages/{rm_p.name}"
+            stage_metrics["tail_ridge_map"][fk] = {"tail_state": tst_arr[t], "fg_max": round(float(fg_cor.max()), 1)}
+
+            # 5. Eye Rotation Fit + 7. Full Overlay via _draw_frame_overlays
+            comp = _draw_frame_overlays(raw_bgr, df.iloc[t], calib.k_rot, calib.iod_px)
+            eye_zoom = comp[:540, -540:].copy()
+            er_p = st_dir / f"eye_rotation_fit_s{t:06d}.png"
+            cv2.imwrite(str(er_p), _stage_banner(eye_zoom, f"5. Hybrid Intensity+Gradient Eye Rotation Fit | f={t}", f"L={df['left_eye_rel_deg'].iat[t]:+.2f}d | R={df['right_eye_rel_deg'].iat[t]:+.2f}d | Conj={conj[t]:+.2f}d", max_w=720))
+            stage_imgs["eye_rotation_fit"][fk] = f"{stem}_stages/{er_p.name}"
+            stage_metrics["eye_rotation_fit"][fk] = {"conjugate_deg": None if not np.isfinite(conj[t]) else round(float(conj[t]), 2)}
+
+            # 6. Hybrid Tail DP 9-pt midline zoomed corridor
+            tail_vis = cur_cor.copy()
+            tail_cols = [(0, 230, 120), (0, 240, 180), (0, 245, 235), (0, 220, 255), (0, 185, 255), (0, 145, 255), (0, 100, 255), (40, 60, 255), (80, 30, 255)]
+            pts_c: List[Tuple[int, int]] = []
+            for k_pt in range(N_TAIL_PTS):
+                tx_r, ty_r = df[f"tail_{k_pt}_x_px"].iat[t], df[f"tail_{k_pt}_y_px"].iat[t]
+                if np.isfinite(tx_r) and np.isfinite(ty_r) and w_raw is not None:
+                    cu, cv_p = img_to_canon_xy(float(tx_r), float(ty_r), w_raw, h_raw, calib.k_rot)
+                    pts_c.append((int(round(float(cu) - dx_c - u0)), int(round(float(cv_p) - dy_c - v0))))
+            if len(pts_c) >= 2:
+                for i_pt in range(len(pts_c) - 1):
+                    cv2.line(tail_vis, pts_c[i_pt], pts_c[i_pt + 1], (0, 240, 200), 2, cv2.LINE_AA)
+                for k_pt, p_pt in enumerate(pts_c):
+                    cv2.circle(tail_vis, p_pt, 4, tail_cols[k_pt], -1, cv2.LINE_AA)
+            dp_p = st_dir / f"hybrid_tail_dp_s{t:06d}.png"
+            tl_val = df["tail_length_iod"].iat[t]
+            cv2.imwrite(str(dp_p), _stage_banner(tail_vis, f"6. Hybrid Cantilever+Beam 9-pt Tail DP | f={t}", f"tail_state={tst_arr[t]} | len={tl_val:.2f} IOD | tip_ang={t_tip[t]:+.1f}deg"))
+            stage_imgs["hybrid_tail_dp"][fk] = f"{stem}_stages/{dp_p.name}"
+            stage_metrics["hybrid_tail_dp"][fk] = {"tail_tip_angle_deg": None if not np.isfinite(t_tip[t]) else round(float(t_tip[t]), 2), "tail_length_iod": None if not np.isfinite(tl_val) else round(float(tl_val), 2)}
+
+            # 7. Tracked Overlay
+            ov_p = st_dir / f"tracked_overlay_s{t:06d}.png"
+            cv2.imwrite(str(ov_p), _stage_banner(comp, f"7. Full Tracked Eyes & Tail Verification | f={t}", f"state={st_lbl} | tail={tst_arr[t]} | epoch={ep_lbl}"))
+            stage_imgs["tracked_overlay"][fk] = f"{stem}_stages/{ov_p.name}"
+            stage_metrics["tracked_overlay"][fk] = {"tracking_state": st_lbl}
+    finally:
+        cap.release()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "zfish_larval_okr_tail",
+        "script": str(Path(__file__).resolve()),
+        "video": str(vid.resolve()),
+        "tracked_video": str(mp4_path.resolve()) if mp4_path.is_file() else None,
+        "csv_path": str(csv_path.resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_canonical_sync", "title": "Canonical Frame & Sync", "category": "input_sync", "description": "Canonical head-right oriented frame with flash & OKR epoch flags.", "scope": "frame", "images": stage_imgs["raw_canonical_sync"], "metrics": stage_metrics["raw_canonical_sync"]},
+            {"id": "head_eye_calibration", "title": "Head & Eye Anatomy Calibration", "category": "calibration", "description": "Snout-contour + neck-notch orientation and limbus dark eyecup ellipse calibration.", "scope": "session", "image": cal_path.name, "metrics": {"iod_px": round(float(calib.iod_px), 1), "k_rot": int(calib.k_rot)}},
+            {"id": "stabilized_tail_bg", "title": "Rigid Stabilization & Tail BG", "category": "background", "description": "High-pass rigid stage stabilization and illumination-matched p92 tail background.", "scope": "frame", "images": stage_imgs["stabilized_tail_bg"], "metrics": stage_metrics["stabilized_tail_bg"]},
+            {"id": "tail_ridge_map", "title": "Tail Diff & Ridge Response", "category": "detection", "description": "Corridor subtraction + tapered-width transverse matched-filter ridge map.", "scope": "frame", "images": stage_imgs["tail_ridge_map"], "metrics": stage_metrics["tail_ridge_map"]},
+            {"id": "eye_rotation_fit", "title": "Eye Rotation Fitting", "category": "anatomy", "description": "Zoomed bilateral eyes with major axis, optical normal, and ZNCC angle estimates.", "scope": "frame", "images": stage_imgs["eye_rotation_fit"], "metrics": stage_metrics["eye_rotation_fit"]},
+            {"id": "hybrid_tail_dp", "title": "Hybrid 9-pt Tail DP Midline", "category": "temporal", "description": "Cantilever + distal arclength-beam DP 9-point midline in stabilized tail corridor.", "scope": "frame", "images": stage_imgs["hybrid_tail_dp"], "metrics": stage_metrics["hybrid_tail_dp"]},
+            {"id": "tracked_overlay", "title": "Final Tracked Overlay", "category": "temporal", "description": "Full-frame eyes + 9-point tail verification overlay with HUD.", "scope": "frame", "images": stage_imgs["tracked_overlay"], "metrics": stage_metrics["tracked_overlay"]},
+            {"id": "spotcheck_qc", "title": "Spotcheck Montage", "category": "qa", "description": "Multi-frame montage across OKR epochs, peak tail flicks, and flashes.", "scope": "session", "image": spot_path.name},
+            {"id": "trace_qc", "title": "Full-Session Trace QC", "category": "qa", "description": "Bilateral eye angles, tail tip angle, tail length, and stimulus epochs.", "scope": "session", "image": trace_path.name},
+        ],
+    }
+    manifest_path = c_root / f"{stem}_stages.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[Stages] Wrote {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_single_video(
     video_path: Path,
     output_dir: Optional[Path] = None,
@@ -2404,6 +2633,7 @@ def process_single_video(
     skip_existing: bool = False,
     video_stride: int = 1,
     video_fps: Optional[float] = None,
+    inspect_stages: Optional[str] = None,
 ) -> Path:
     """Process one agarose-embedded larval zebrafish recording end-to-end."""
     vid = video_path.resolve()
@@ -2415,8 +2645,9 @@ def process_single_video(
     cal_path = c_root / f"{vid.stem}_cal_overlay.png"
     spot_path = c_root / f"{vid.stem}_spotcheck.png"
     trace_path = c_root / f"{vid.stem}_trace_qc.png"
+    stages_json = c_root / f"{vid.stem}_stages.json"
 
-    if skip_existing and csv_path.exists() and (no_video or mp4_path.exists()):
+    if skip_existing and csv_path.exists() and (no_video or mp4_path.exists()) and ((inspect_stages is None) or stages_json.exists()):
         print(f"[Skip] Outputs already exist for {vid.name}")
         return csv_path
 
@@ -2443,6 +2674,21 @@ def process_single_video(
     if not no_video:
         render_verification_video(vid, mp4_path, calib, df, video_stride=video_stride, video_fps=video_fps)
 
+    if inspect_stages is not None:
+        export_stage_bundle(
+            vid=vid,
+            c_root=c_root,
+            mp4_path=mp4_path,
+            csv_path=csv_path,
+            calib=calib,
+            arr_canon=arr_canon,
+            df=df,
+            cal_path=cal_path,
+            spot_path=spot_path,
+            trace_path=trace_path,
+            inspect_spec=inspect_stages,
+        )
+
     return csv_path
 
 
@@ -2463,6 +2709,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos.")
     parser.add_argument("--video-stride", type=int, default=1, help="Frame stride when rendering *_tracked.mp4 (default: 1).")
     parser.add_argument("--video-fps", type=float, default=None, help="Playback FPS for *_tracked.mp4 (default: source fps / stride).")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -2880,6 +3133,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 skip_existing=args.skip_existing,
                 video_stride=max(1, int(args.video_stride)),
                 video_fps=args.video_fps,
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} workers...")
@@ -2894,6 +3148,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "skip_existing": args.skip_existing,
                 "video_stride": max(1, int(args.video_stride)),
                 "video_fps": args.video_fps,
+                "inspect_stages": args.inspect_stages,
             }
             for v in videos
         ]

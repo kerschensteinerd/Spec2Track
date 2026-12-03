@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import json
 import os
 import queue
 import signal
@@ -1439,6 +1440,245 @@ def discover_videos(inputs: Sequence[str]) -> List[Path]:
     return found
 
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 960) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:85], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:105], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    video_path: Path,
+    c_dir: Path,
+    mp4_path: Path,
+    csv_path: Path,
+    calib: CalibrationData,
+    bg_dark: np.ndarray,
+    bg_light: np.ndarray,
+    x_smooth: np.ndarray,
+    y_smooth: np.ndarray,
+    light_on: np.ndarray,
+    is_vis: np.ndarray,
+    dt_eff: np.ndarray,
+    fps: float,
+    renderer: SchematicRenderer,
+    cal_png: Path,
+    spot_png: Path,
+    inspect_spec: str,
+) -> Path:
+    """Export sequential pipeline stage visualizations and <stem>_stages.json manifest."""
+    stem = video_path.stem
+    c_dir.mkdir(parents=True, exist_ok=True)
+    st_dir = c_dir / f"{stem}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(x_smooth)
+    auto_cands: List[int] = []
+    off_idx = np.where(~light_on)[0]
+    on_idx = np.where(light_on)[0]
+    if len(off_idx) > 0:
+        auto_cands.append(int(off_idx[len(off_idx) // 4]))
+    if len(on_idx) > 0:
+        auto_cands.append(int(on_idx[0]))
+        auto_cands.append(int(on_idx[len(on_idx) // 2]))
+    trans = np.where(light_on[1:] != light_on[:-1])[0]
+    if len(trans) > 0:
+        auto_cands.append(int(trans[0]))
+    occ_idx = np.where(~is_vis)[0]
+    if len(occ_idx) > 0:
+        auto_cands.append(int(occ_idx[len(occ_idx) // 2]))
+    step_cm = np.hypot(np.diff(x_smooth, prepend=x_smooth[0]), np.diff(y_smooth, prepend=y_smooth[0]))
+    if float(step_cm.max()) > 0:
+        auto_cands.append(int(np.argmax(step_cm)))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n, auto_cands, default_count=8)
+
+    h, w = calib.valid_floor_mask.shape
+    ys_f, xs_f = np.where(calib.valid_floor_mask)
+    y0, y1 = max(0, int(ys_f.min()) - 2), min(h, int(ys_f.max()) + 3)
+    x0, x1 = max(0, int(xs_f.min()) - 2), min(w, int(xs_f.max()) + 3)
+    valid_u8_roi = (calib.valid_floor_mask[y0:y1, x0:x1].astype(np.uint8) * 255)
+    inner_sub = calib.inner_floor_mask[y0:y1:4, x0:x1:4]
+    in_ys_s, in_xs_s = np.where(inner_sub)
+    in_ys, in_xs = in_ys_s * 4 + y0, in_xs_s * 4 + x0
+    c_fl, _ = cv2.findContours(calib.valid_floor_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    bg_d_vis = bg_dark.copy() if bg_dark.ndim == 3 else cv2.cvtColor(bg_dark, cv2.COLOR_GRAY2BGR)
+    bg_l_vis = bg_light.copy() if bg_light.ndim == 3 else cv2.cvtColor(bg_light, cv2.COLOR_GRAY2BGR)
+    bg_d_gray = cv2.cvtColor(bg_dark, cv2.COLOR_BGR2GRAY) if bg_dark.ndim == 3 else bg_dark
+    bg_l_gray = cv2.cvtColor(bg_light, cv2.COLOR_BGR2GRAY) if bg_light.ndim == 3 else bg_light
+    cv2.drawContours(bg_d_vis, c_fl, -1, (60, 230, 120), 2)
+    cv2.drawContours(bg_l_vis, c_fl, -1, (0, 220, 255), 2)
+
+    b_ramp = np.arange(256, dtype=np.float32)
+    thresh_u8_lut = np.clip(0.13 * b_ramp + 0.0024 * np.maximum(0.0, b_ramp - 102.0) ** 2 + 0.5, 10.0, 44.0).astype(np.uint8)
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_input": {},
+        "epoch_background": {},
+        "foreground_diff": {},
+        "candidate_blobs": {},
+        "viterbi_schematic": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in stage_imgs}
+
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            fk = str(t)
+            l_on = bool(light_on[t])
+            st_lbl = "visible" if is_vis[t] else "occluded"
+
+            # 1. Raw input
+            raw_p = st_dir / f"raw_input_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(frame, f"1. Raw Open-Field Frame | f={t}", f"t={t/fps:.2f}s | light={'ON' if l_on else 'OFF'} | state={st_lbl}"))
+            stage_imgs["raw_input"][fk] = f"{stem}_stages/{raw_p.name}"
+            stage_metrics["raw_input"][fk] = {"time_s": round(t / fps, 2), "visible_light": "ON" if l_on else "OFF"}
+
+            # 3. Epoch background
+            bg_ref = bg_l_gray if l_on else bg_d_gray
+            bg_p = st_dir / f"epoch_background_s{t:06d}.png"
+            cv2.imwrite(str(bg_p), _stage_banner(bg_l_vis if l_on else bg_d_vis, f"3. Epoch p90 Background ({'LIGHT' if l_on else 'DARK'}) | f={t}", "green/yellow=valid_floor_mask"))
+            stage_imgs["epoch_background"][fk] = f"{stem}_stages/{bg_p.name}"
+            stage_metrics["epoch_background"][fk] = {"epoch": "LIGHT" if l_on else "DARK"}
+
+            # 4. Foreground diff
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            bg_roi = bg_ref[y0:y1, x0:x1]
+            cur_vals = gray[in_ys, in_xs]
+            bg_vals = bg_ref[in_ys, in_xs]
+            ref_p85, ref_p15 = float(np.percentile(bg_vals, 85)), float(np.percentile(bg_vals, 15))
+            cur_p85, cur_p15 = float(np.percentile(cur_vals, 85)), float(np.percentile(cur_vals, 15))
+            slope = float(np.clip((cur_p85 - cur_p15) / max(ref_p85 - ref_p15, 25.0), 0.75, 1.25))
+            offset = float(np.clip(cur_p85 - slope * ref_p85, -45.0, 45.0))
+            scaled_bg = cv2.LUT(bg_roi, np.clip(b_ramp * slope + offset + 0.5, 0.0, 255.0).astype(np.uint8))
+            thresh_roi = cv2.LUT(scaled_bg, thresh_u8_lut)
+            diff_u8 = cv2.subtract(scaled_bg, gray[y0:y1, x0:x1])
+            mask = cv2.morphologyEx(cv2.bitwise_and(cv2.compare(diff_u8, thresh_roi, cv2.CMP_GT), valid_u8_roi), cv2.MORPH_OPEN, k3)
+
+            heat = cv2.applyColorMap(np.clip(np.where(valid_u8_roi > 0, diff_u8, 0).astype(np.float32) * 2.3, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            fg_vis = frame.copy()
+            fg_vis[y0:y1, x0:x1] = cv2.addWeighted(frame[y0:y1, x0:x1], 0.35, heat, 0.65, 0.0)
+            c_m, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(fg_vis[y0:y1, x0:x1], c_m, -1, (0, 255, 160), 2)
+            fg_p = st_dir / f"foreground_diff_s{t:06d}.png"
+            cv2.imwrite(str(fg_p), _stage_banner(fg_vis, f"4. LUT-Normalized Floor Diff & Mask | f={t}", f"slope={slope:.2f}, offset={offset:+.1f} | fg_px={int((mask > 0).sum())}"))
+            stage_imgs["foreground_diff"][fk] = f"{stem}_stages/{fg_p.name}"
+            stage_metrics["foreground_diff"][fk] = {"slope": round(slope, 3), "fg_px": int((mask > 0).sum())}
+
+            # 5. Candidate blobs (Z=1.5 cm world centroids)
+            blob_vis = frame.copy()
+            cv2.drawContours(blob_vis, c_fl, -1, (70, 160, 100), 1)
+            nlab, labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            nb = 0
+            for lab in range(1, nlab):
+                area = int(stats[lab, cv2.CC_STAT_AREA])
+                if 55 <= area <= 4500:
+                    nb += 1
+                    sub = (labels == lab).astype(np.uint8) * 255
+                    core = cv2.morphologyEx(sub, cv2.MORPH_OPEN, k5)
+                    pt = (int(round(x0 + cents[lab, 0])), int(round(y0 + cents[lab, 1])))
+                    wx, wy = lookup_world_bilinear(calib.lut_mouse, float(pt[0]), float(pt[1]))
+                    cv2.circle(blob_vis, pt, 8, (0, 255, 160) if cv2.countNonZero(core) >= 35 else (0, 180, 255), 2, cv2.LINE_AA)
+                    cv2.putText(blob_vis, f"({wx:.1f},{wy:.1f}) a={area}", (pt[0] + 10, pt[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 255, 160), 1, cv2.LINE_AA)
+            b_p = st_dir / f"candidate_blobs_s{t:06d}.png"
+            cv2.imwrite(str(b_p), _stage_banner(blob_vis, f"5. Candidate Blobs & Z=1.5cm World Projection | f={t}", f"blobs={nb} | state={st_lbl}"))
+            stage_imgs["candidate_blobs"][fk] = f"{stem}_stages/{b_p.name}"
+            stage_metrics["candidate_blobs"][fk] = {"blob_count": nb}
+
+            # 6. Viterbi schematic
+            out_vis = renderer.render_pair(frame, t, x_smooth, y_smooth, light_on, is_vis, dt_eff, fps)
+            v_p = st_dir / f"viterbi_schematic_s{t:06d}.png"
+            cv2.imwrite(str(v_p), _stage_banner(out_vis, f"6. Viterbi Path & Rectified Schematic | f={t}", f"pos=({x_smooth[t]:.1f},{y_smooth[t]:.1f})cm | light={'ON' if l_on else 'OFF'} | state={st_lbl}"))
+            stage_imgs["viterbi_schematic"][fk] = f"{stem}_stages/{v_p.name}"
+            stage_metrics["viterbi_schematic"][fk] = {
+                "x_cm": round(float(x_smooth[t]), 2),
+                "y_cm": round(float(y_smooth[t]), 2),
+                "visible_light": "ON" if l_on else "OFF",
+                "tracking_state": st_lbl,
+            }
+    finally:
+        cap.release()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "open_field",
+        "script": str(Path(__file__).resolve()),
+        "video": str(video_path.resolve()),
+        "tracked_video": str(mp4_path.resolve()) if mp4_path.is_file() else None,
+        "csv_path": str(csv_path.resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_input", "title": "Raw Input Frame", "category": "input_sync", "description": "Wide-angle IR frame with visible-light spotlight detection.", "scope": "frame", "images": stage_imgs["raw_input"], "metrics": stage_metrics["raw_input"]},
+            {"id": "calibration", "title": "Sobel 3D Calibration", "category": "calibration", "description": "Glare-robust Sobel/soft_l1 3D pinhole distortion fit + spotlight circle.", "scope": "session", "image": cal_png.name, "metrics": {"rmse_px": round(float(calib.rmse_px), 3), "spot_xy_cm": f"({calib.spot_cx_cm:.1f}, {calib.spot_cy_cm:.1f})"}},
+            {"id": "epoch_background", "title": "Epoch p90 Background", "category": "background", "description": "Hole-repaired Dark or Light local background bank reference.", "scope": "frame", "images": stage_imgs["epoch_background"], "metrics": stage_metrics["epoch_background"]},
+            {"id": "foreground_diff", "title": "LUT Floor Diff & Mask", "category": "detection", "description": "2-point affine LUT normalized difference and adaptive threshold inside valid floor.", "scope": "frame", "images": stage_imgs["foreground_diff"], "metrics": stage_metrics["foreground_diff"]},
+            {"id": "candidate_blobs", "title": "Candidate Blobs (Z=1.5cm)", "category": "detection", "description": "Connected-component mouse candidates projected onto Z=1.5 cm world grid.", "scope": "frame", "images": stage_imgs["candidate_blobs"], "metrics": stage_metrics["candidate_blobs"]},
+            {"id": "viterbi_schematic", "title": "Viterbi Trajectory & Schematic", "category": "temporal", "description": "Globally decoded dt-aware Viterbi trajectory + rectified 50x50 cm spotlight schematic.", "scope": "frame", "images": stage_imgs["viterbi_schematic"], "metrics": stage_metrics["viterbi_schematic"]},
+            {"id": "spotcheck_qc", "title": "16-Frame Spotcheck Grid", "category": "qa", "description": "Stratified 16-panel grid across Dark/Light blocks, corners, and max jumps.", "scope": "session", "image": spot_png.name},
+        ],
+    }
+    manifest_path = c_dir / f"{stem}_stages.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[Stages] Wrote {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_one_video(
     video_path: Path,
     no_video: bool = False,
@@ -1447,6 +1687,8 @@ def process_one_video(
     spotcheck_dir: Optional[Path] = None,
     skip_existing: bool = False,
     multi_video: bool = False,
+    cache_dir: Optional[Path] = None,
+    inspect_stages: Optional[str] = None,
 ) -> str:
     """Run calibration, Viterbi tracking, CSV export, and verification MP4 for one video."""
     video_path = video_path.expanduser().resolve()
@@ -1456,11 +1698,14 @@ def process_one_video(
     stem = video_path.stem
     csv_path = folder / f"{stem}_tracked.csv"
     out_video_path = folder / f"{stem}_tracked.mp4"
+    c_dir = cache_dir.expanduser().resolve() if cache_dir is not None else (folder / "_tracking_cache")
+    stages_json = c_dir / f"{stem}_stages.json"
 
     if skip_existing and not calibrate_only:
         csv_ok = csv_path.is_file()
         mp4_ok = no_video or out_video_path.is_file()
-        if csv_ok and mp4_ok:
+        st_ok = (inspect_stages is None) or stages_json.is_file()
+        if csv_ok and mp4_ok and st_ok:
             print(f"[{stem}] Outputs already exist; skipping (--skip-existing).")
             return stem
 
@@ -1530,6 +1775,35 @@ def process_one_video(
             video_path, out_video_path, renderer, x_smooth, y_smooth, light_on, is_vis, dt_eff, fps
         )
 
+    if inspect_stages is not None:
+        c_dir.mkdir(parents=True, exist_ok=True)
+        cal_cache_png = c_dir / f"{stem}_cal_overlay.png"
+        spot_cache_png = c_dir / f"{stem}_spotcheck.png"
+        save_calib_verify(bg_light, calib, cal_cache_png)
+        save_spotcheck_16(
+            video_path, renderer, x_smooth, y_smooth, light_on, is_vis, dt_eff, fps, audit_info,
+            spot_cache_png,
+        )
+        export_stage_bundle(
+            video_path=video_path,
+            c_dir=c_dir,
+            mp4_path=out_video_path,
+            csv_path=csv_path,
+            calib=calib,
+            bg_dark=bg_dark,
+            bg_light=bg_light,
+            x_smooth=x_smooth,
+            y_smooth=y_smooth,
+            light_on=light_on,
+            is_vis=is_vis,
+            dt_eff=dt_eff,
+            fps=fps,
+            renderer=renderer,
+            cal_png=cal_cache_png,
+            spot_png=spot_cache_png,
+            inspect_spec=inspect_stages,
+        )
+
     return stem
 
 
@@ -1557,6 +1831,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-existing", action="store_true", help="Skip videos whose outputs already exist.")
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos.")
     parser.add_argument("--spotcheck-dir", type=Path, default=None, help="Directory to write calibration and 16-frame spot-check PNGs.")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="Directory for QC stage bundles (default: <video-dir>/_tracking_cache).")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -2133,6 +2415,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 spotcheck_dir=args.spotcheck_dir,
                 skip_existing=args.skip_existing,
                 multi_video=multi_video,
+                cache_dir=args.cache_dir,
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} workers...")
@@ -2147,6 +2431,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     args.spotcheck_dir,
                     args.skip_existing,
                     multi_video,
+                    args.cache_dir,
+                    args.inspect_stages,
                 )
                 for vp in videos
             ]

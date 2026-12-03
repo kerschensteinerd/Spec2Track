@@ -42,7 +42,7 @@ python assays/mice/looming/track_looming.py path/to/looming_videos --workers 2 -
 python assays/mice/looming/track_looming.py path/to/video.mp4 --no-video
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

@@ -41,7 +41,7 @@ python assays/zebrafish/zfish_adult_okr/track_zfish_adult_okr.py path/to/zfish_a
 python assays/zebrafish/zfish_adult_okr/track_zfish_adult_okr.py path/to/video.avi --from-csv
 ```
 
-Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride`, `--video-fps`, `--gui`, `--no-gui`.
+Key flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride`, `--video-fps`, `--gui`, `--no-gui`, `--inspect-stages`.
 
 ---
 

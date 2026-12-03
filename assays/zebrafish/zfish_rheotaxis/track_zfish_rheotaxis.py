@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import json
 import math
 import multiprocessing as mp
 import os
@@ -2921,6 +2922,270 @@ def run_audit(video_path: Path, calib: ChamberCalibration, df: pd.DataFrame) -> 
     print("==========================================\n")
 
 
+def _parse_inspect_stage_frames(
+    spec: Optional[str], n_frames: int, auto_candidates: Sequence[int], default_count: int = 8
+) -> List[int]:
+    if n_frames <= 0:
+        return []
+    s = (spec or "auto").strip().lower()
+    if s == "auto" or s.startswith("auto:") or s.startswith("count:"):
+        target_n = default_count
+        if ":" in s:
+            try:
+                target_n = max(1, int(s.split(":", 1)[1]))
+            except ValueError:
+                target_n = default_count
+        target_n = min(target_n, n_frames)
+        picked: List[int] = []
+        seen: set[int] = set()
+        for c in auto_candidates:
+            ci = max(0, min(n_frames - 1, int(c)))
+            if ci not in seen:
+                seen.add(ci)
+                picked.append(ci)
+                if len(picked) >= target_n:
+                    break
+        if len(picked) < target_n:
+            for g in np.linspace(0, n_frames - 1, min(n_frames, target_n * 2)).round().astype(int):
+                gi = int(g)
+                if gi not in seen:
+                    seen.add(gi)
+                    picked.append(gi)
+                    if len(picked) >= target_n:
+                        break
+        return sorted(picked)
+    out: List[int] = []
+    for tok in s.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            out.append(max(0, min(n_frames - 1, int(tok))))
+        except ValueError:
+            continue
+    return sorted(set(out)) if out else [0]
+
+
+def _stage_banner(img_bgr: np.ndarray, title: str, subtitle: str = "", max_w: int = 960) -> np.ndarray:
+    h, w = img_bgr.shape[:2]
+    if w > max_w:
+        scale = max_w / float(w)
+        img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        h, w = img_bgr.shape[:2]
+    bar = np.full((42, w, 3), (20, 24, 30), dtype=np.uint8)
+    cv2.putText(bar, title[:85], (10, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 242, 250), 1, cv2.LINE_AA)
+    if subtitle:
+        cv2.putText(bar, subtitle[:105], (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (165, 200, 225), 1, cv2.LINE_AA)
+    return np.vstack([bar, img_bgr])
+
+
+def export_stage_bundle(
+    vid: Path,
+    c_root: Path,
+    mp4_path: Path,
+    csv_path: Path,
+    calib: ChamberCalibration,
+    df: pd.DataFrame,
+    cal_path: Path,
+    spot_path: Path,
+    trace_path: Path,
+    inspect_spec: str,
+) -> Path:
+    """Export sequential pipeline stage visualizations and <stem>_stages.json manifest."""
+    stem = vid.stem
+    c_root.mkdir(parents=True, exist_ok=True)
+    st_dir = c_root / f"{stem}_stages"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(df)
+    h, w = calib.height, calib.width
+    hx_px = df["head_x_mm"].to_numpy(dtype=np.float64) * PX_PER_MM
+    hy_px = (h - 1) - df["head_y_mm"].to_numpy(dtype=np.float64) * PX_PER_MM
+    lx_px = df["left_eye_x_mm"].to_numpy(dtype=np.float64) * PX_PER_MM
+    ly_px = (h - 1) - df["left_eye_y_mm"].to_numpy(dtype=np.float64) * PX_PER_MM
+    rx_px = df["right_eye_x_mm"].to_numpy(dtype=np.float64) * PX_PER_MM
+    ry_px = (h - 1) - df["right_eye_y_mm"].to_numpy(dtype=np.float64) * PX_PER_MM
+    hdg = df["heading_deg"].to_numpy(dtype=np.float64)
+    spd = df["head_speed_mm_s"].to_numpy(dtype=np.float64)
+    t_tip = df["tail_tip_angle_deg"].to_numpy(dtype=np.float64)
+    st_arr = df["tracking_state"].astype(str).to_numpy()
+    tst_arr = df["tail_tracking_state"].astype(str).to_numpy()
+    flow_arr = df["water_flow"].astype(str).to_numpy()
+
+    tx_px = np.column_stack([df[f"tail_{k}_x_mm"].to_numpy(dtype=np.float64) * PX_PER_MM for k in range(N_TAIL_PTS)])
+    ty_px = np.column_stack([(h - 1) - df[f"tail_{k}_y_mm"].to_numpy(dtype=np.float64) * PX_PER_MM for k in range(N_TAIL_PTS)])
+
+    auto_cands: List[int] = [0]
+    if 0 < calib.flow_onset_frame < n:
+        auto_cands.append(max(0, calib.flow_onset_frame - 25))
+        auto_cands.append(min(n - 1, (calib.flow_onset_frame + calib.meniscus_end_frame) // 2))
+    vis_idx = np.where((st_arr == "visible") & np.isfinite(hx_px) & np.isfinite(t_tip))[0]
+    if len(vis_idx) > 0:
+        auto_cands.append(int(vis_idx[int(np.nanargmax(np.where(np.isfinite(spd[vis_idx]), spd[vis_idx], -1.0)))]))
+        auto_cands.append(int(vis_idx[int(np.argmax(np.abs(t_tip[vis_idx])))]))
+    for sp in ("partial", "estimated", "occluded"):
+        s_idx = np.where((st_arr == sp) | (tst_arr == sp))[0]
+        if len(s_idx) > 0:
+            auto_cands.append(int(s_idx[len(s_idx) // 2]))
+    sel_frames = _parse_inspect_stage_frames(inspect_spec, n, auto_cands, default_count=8)
+
+    bg_st_vis = cv2.cvtColor(calib.bg_static, cv2.COLOR_GRAY2BGR)
+    bg_fl_vis = cv2.cvtColor(calib.bg_flow, cv2.COLOR_GRAY2BGR)
+    for bv in (bg_st_vis, bg_fl_vis):
+        cv2.line(bv, (calib.chamber_x_left, 0), (calib.chamber_x_left, h - 1), (0, 220, 100), 2)
+        cv2.line(bv, (calib.chamber_x_right, 0), (calib.chamber_x_right, h - 1), (0, 220, 100), 2)
+        cv2.line(bv, (calib.chamber_x_left, calib.mesh_y_top), (calib.chamber_x_right, calib.mesh_y_top), (240, 200, 40), 2)
+        cv2.line(bv, (calib.chamber_x_left, calib.mesh_y_bot), (calib.chamber_x_right, calib.mesh_y_bot), (240, 200, 40), 2)
+
+    stage_imgs: Dict[str, Dict[str, str]] = {
+        "raw_input": {},
+        "dual_background": {},
+        "meniscus_net_diff": {},
+        "head_eye_polarity": {},
+        "wave_tail_centerline": {},
+        "tracked_overlay": {},
+    }
+    stage_metrics: Dict[str, Dict[str, Dict[str, Any]]] = {k: {} for k in stage_imgs}
+
+    cap = cv2.VideoCapture(str(vid))
+    try:
+        for t in sel_frames:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(t))
+            ok, fr = cap.read()
+            if not ok or fr is None:
+                continue
+            if fr.ndim == 2:
+                fr = cv2.cvtColor(fr, cv2.COLOR_GRAY2BGR)
+            fk = str(t)
+            is_flow = t >= calib.flow_onset_frame
+            st_lbl = st_arr[t]
+
+            # 1. Raw input
+            raw_p = st_dir / f"raw_input_s{t:06d}.png"
+            cv2.imwrite(str(raw_p), _stage_banner(fr, f"1. Raw 500 fps Chamber Frame | f={t}", f"t={df['time_s'].iat[t]:.3f}s | flow={flow_arr[t]} | state={st_lbl}"))
+            stage_imgs["raw_input"][fk] = f"{stem}_stages/{raw_p.name}"
+            stage_metrics["raw_input"][fk] = {"time_s": round(float(df["time_s"].iat[t]), 3), "water_flow": flow_arr[t], "state": st_lbl}
+
+            # 3. Dual background (static vs flow)
+            bg_p = st_dir / f"dual_background_s{t:06d}.png"
+            cv2.imwrite(str(bg_p), _stage_banner(bg_fl_vis if is_flow else bg_st_vis, f"3. Dual {'FLOW' if is_flow else 'STATIC'} Background | f={t}", f"green=chamber_walls | cyan=woven_mesh_bounds | flow_onset={calib.flow_onset_frame}"))
+            stage_imgs["dual_background"][fk] = f"{stem}_stages/{bg_p.name}"
+            stage_metrics["dual_background"][fk] = {"epoch": "FLOW" if is_flow else "STATIC"}
+
+            # Crop ROI centered on head (fallback chamber center)
+            cx_r = float(hx_px[t]) if np.isfinite(hx_px[t]) else 0.5 * (calib.chamber_x_left + calib.chamber_x_right)
+            cy_r = float(hy_px[t]) if np.isfinite(hy_px[t]) else 0.5 * (calib.mesh_y_top + calib.mesh_y_bot)
+            x0 = max(0, int(round(cx_r)) - ROI_HALF_PX)
+            y0 = max(0, int(round(cy_r)) - ROI_HALF_PX)
+            x1 = min(w, x0 + 2 * ROI_HALF_PX)
+            y1 = min(h, y0 + 2 * ROI_HALF_PX)
+            x0 = max(0, x1 - 2 * ROI_HALF_PX)
+            y0 = max(0, y1 - 2 * ROI_HALF_PX)
+
+            g_roi = crop_to_gray(fr, y0, y1, x0, x1, calib.is_mono)
+            bg_src = calib.bg_flow if is_flow else calib.bg_static
+            bg_roi = bg_src[y0:y1, x0:x1]
+            diff_raw = cv2.subtract(bg_roi, g_roi)
+            diff_aligned, bg_aligned = _net_aligned_diff(bg_roi, g_roi, y0, calib, t, (cx_r - x0, cy_r - y0))
+            diff_clean, tail_map = _build_wave_invariant_tail_map(g_roi, bg_aligned, diff_aligned, x0, y0, calib)
+
+            # 4. Raw diff vs net-aligned & meniscus-suppressed diff (side-by-side ROI)
+            h_raw = cv2.applyColorMap(np.clip(diff_raw.astype(np.float32) * 3.0, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            h_cln = cv2.applyColorMap(np.clip(diff_clean.astype(np.float32) * 3.0, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+            cv2.putText(h_raw, "Raw BG Diff", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(h_cln, "Net-Aligned + Meniscus Suppressed", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+            mn_p = st_dir / f"meniscus_net_diff_s{t:06d}.png"
+            cv2.imwrite(str(mn_p), _stage_banner(np.hstack([h_raw, h_cln]), f"4. Woven-Net Phase Alignment & Meniscus Suppression | f={t}", f"raw_max={int(diff_raw.max())} | clean_max={int(diff_clean.max())}"))
+            stage_imgs["meniscus_net_diff"][fk] = f"{stem}_stages/{mn_p.name}"
+            stage_metrics["meniscus_net_diff"][fk] = {"clean_diff_max": int(diff_clean.max())}
+
+            has_hd_eyes = (
+                np.isfinite(hx_px[t]) and np.isfinite(hy_px[t])
+                and np.isfinite(lx_px[t]) and np.isfinite(ly_px[t])
+                and np.isfinite(rx_px[t]) and np.isfinite(ry_px[t])
+                and np.isfinite(hdg[t])
+            )
+
+            # 5. Head & Eye Polarity Crop (zoomed 3x around head)
+            h_half = 55
+            hx0, hx1 = max(0, int(round(cx_r)) - h_half), min(w, int(round(cx_r)) + h_half)
+            hy0, hy1 = max(0, int(round(cy_r)) - h_half), min(h, int(round(cy_r)) + h_half)
+            h_crop = cv2.resize(fr[hy0:hy1, hx0:hx1].copy(), (330, 330), interpolation=cv2.INTER_NEAREST)
+            sc_h = 330.0 / float(max(1, hx1 - hx0))
+            if has_hd_eyes:
+                _draw_tail_and_head_on_crop(
+                    h_crop, hx0, hy0, sc_h, float(hx_px[t]), float(hy_px[t]),
+                    float(lx_px[t]), float(ly_px[t]), float(rx_px[t]), float(ry_px[t]),
+                    float(hdg[t]), tx_px[t], ty_px[t], draw_tail=False,
+                )
+            he_p = st_dir / f"head_eye_polarity_s{t:06d}.png"
+            cv2.imwrite(str(he_p), _stage_banner(h_crop, f"5. Eyes, Swim Bladder & Dorsal Heading Polarity | f={t}", f"hdg={hdg[t]:+.1f}deg | iod={df['inter_eye_dist_mm'].iat[t]:.2f}mm", max_w=720))
+            stage_imgs["head_eye_polarity"][fk] = f"{stem}_stages/{he_p.name}"
+            stage_metrics["head_eye_polarity"][fk] = {"heading_deg": None if not np.isfinite(hdg[t]) else round(float(hdg[t]), 2)}
+
+            # 6. Wave-Invariant Tail Map + 9-pt Centerline
+            tm_u8 = np.clip(tail_map * 3.0, 0, 255).astype(np.uint8)
+            t_heat = cv2.resize(cv2.applyColorMap(tm_u8, cv2.COLORMAP_INFERNO), (460, 460), interpolation=cv2.INTER_NEAREST)
+            sc_t = 460.0 / float(max(1, x1 - x0))
+            if has_hd_eyes:
+                _draw_tail_and_head_on_crop(
+                    t_heat, x0, y0, sc_t, float(hx_px[t]), float(hy_px[t]),
+                    float(lx_px[t]), float(ly_px[t]), float(rx_px[t]), float(ry_px[t]),
+                    float(hdg[t]), tx_px[t], ty_px[t], draw_tail=True, is_estimated=(tst_arr[t] == "estimated"),
+                )
+            wt_p = st_dir / f"wave_tail_centerline_s{t:06d}.png"
+            cv2.imwrite(str(wt_p), _stage_banner(t_heat, f"6. Wave-Invariant Tail Map & 9-pt Centerline | f={t}", f"tail_state={tst_arr[t]} | tip_ang={t_tip[t]:+.1f}deg | len={df['tail_length_mm'].iat[t]:.2f}mm", max_w=720))
+            stage_imgs["wave_tail_centerline"][fk] = f"{stem}_stages/{wt_p.name}"
+            stage_metrics["wave_tail_centerline"][fk] = {"tail_state": tst_arr[t], "tail_tip_angle_deg": None if not np.isfinite(t_tip[t]) else round(float(t_tip[t]), 2)}
+
+            # 7. Final Tracked Overlay (Full frame left + 2x zoomed fish right + HUD)
+            left_p = cv2.resize(fr, (600, 480), interpolation=cv2.INTER_AREA)
+            sx_l, sy_l = 600.0 / float(w), 480.0 / float(h)
+            cv2.line(left_p, (int(round(calib.chamber_x_left * sx_l)), 0), (int(round(calib.chamber_x_left * sx_l)), 479), (0, 210, 90), 1)
+            cv2.line(left_p, (int(round(calib.chamber_x_right * sx_l)), 0), (int(round(calib.chamber_x_right * sx_l)), 479), (0, 210, 90), 1)
+            if np.isfinite(hx_px[t]) and np.isfinite(hy_px[t]):
+                cv2.circle(left_p, (int(round(hx_px[t] * sx_l)), int(round(hy_px[t] * sy_l))), 5, (0, 240, 255), 2)
+            right_z = cv2.resize(fr[y0:y1, x0:x1].copy(), (480, 480), interpolation=cv2.INTER_NEAREST)
+            sc_z = 480.0 / float(max(1, x1 - x0))
+            if has_hd_eyes:
+                _draw_tail_and_head_on_crop(
+                    right_z, x0, y0, sc_z, float(hx_px[t]), float(hy_px[t]),
+                    float(lx_px[t]), float(ly_px[t]), float(rx_px[t]), float(ry_px[t]),
+                    float(hdg[t]), tx_px[t], ty_px[t], draw_tail=(tst_arr[t] not in ("occluded", "not_present")), is_estimated=(tst_arr[t] == "estimated"),
+                )
+            ov_p = st_dir / f"tracked_overlay_s{t:06d}.png"
+            cv2.imwrite(str(ov_p), _stage_banner(np.hstack([left_p, right_z]), f"7. Full Chamber & Zoomed Eyes/Head/Tail Output | f={t}", f"spd={spd[t]:.1f}mm/s | flow={flow_arr[t]} | state={st_lbl}"))
+            stage_imgs["tracked_overlay"][fk] = f"{stem}_stages/{ov_p.name}"
+            stage_metrics["tracked_overlay"][fk] = {"head_speed_mm_s": None if not np.isfinite(spd[t]) else round(float(spd[t]), 2), "tracking_state": st_lbl}
+    finally:
+        cap.release()
+
+    manifest = {
+        "schema_version": "1.0",
+        "assay": "zfish_rheotaxis",
+        "script": str(Path(__file__).resolve()),
+        "video": str(vid.resolve()),
+        "tracked_video": str(mp4_path.resolve()) if mp4_path.is_file() else None,
+        "csv_path": str(csv_path.resolve()),
+        "frames": sel_frames,
+        "stages": [
+            {"id": "raw_input", "title": "Raw 500 fps Chamber Frame", "category": "input_sync", "description": "Raw monochrome 500 fps chamber image and static/flow protocol state.", "scope": "frame", "images": stage_imgs["raw_input"], "metrics": stage_metrics["raw_input"]},
+            {"id": "chamber_calibration", "title": "Chamber & Mesh Calibration", "category": "calibration", "description": "Inner acrylic chamber walls, meniscus zone, woven flow nets, and flow onset.", "scope": "session", "image": cal_path.name, "metrics": {"flow_onset_frame": int(calib.flow_onset_frame), "chamber_x": [int(calib.chamber_x_left), int(calib.chamber_x_right)]}},
+            {"id": "dual_background", "title": "Dual Static / Flow BG", "category": "background", "description": "Separated hole-repaired static vs. flow background reference.", "scope": "frame", "images": stage_imgs["dual_background"], "metrics": stage_metrics["dual_background"]},
+            {"id": "meniscus_net_diff", "title": "Net Align & Meniscus Suppress", "category": "detection", "description": "Phase-correlated woven-net alignment + vertical wall meniscus stripe suppression.", "scope": "frame", "images": stage_imgs["meniscus_net_diff"], "metrics": stage_metrics["meniscus_net_diff"]},
+            {"id": "head_eye_polarity", "title": "Eyes & Heading Polarity", "category": "anatomy", "description": "Zoomed head patch resolving left/right eye extrema and 360-deg dorsal heading.", "scope": "frame", "images": stage_imgs["head_eye_polarity"], "metrics": stage_metrics["head_eye_polarity"]},
+            {"id": "wave_tail_centerline", "title": "Wave-Invariant Tail Centerline", "category": "anatomy", "description": "High-pass illumination-wave-invariant tail map + 9-point equal-arclength centerline.", "scope": "frame", "images": stage_imgs["wave_tail_centerline"], "metrics": stage_metrics["wave_tail_centerline"]},
+            {"id": "tracked_overlay", "title": "Final Tracked Overlay", "category": "temporal", "description": "Chamber view + 2x stabilized zoom overlay of head, eyes, and 9-point tail.", "scope": "frame", "images": stage_imgs["tracked_overlay"], "metrics": stage_metrics["tracked_overlay"]},
+            {"id": "spotcheck_qc", "title": "Spotcheck Montage", "category": "qa", "description": "Multi-frame montage spanning static baseline, meniscus transition, and swim bouts.", "scope": "session", "image": spot_path.name},
+            {"id": "trace_qc", "title": "Full-Session Trace QC", "category": "qa", "description": "Head speed, heading relative to flow, tail tip bend angle, and curvature.", "scope": "session", "image": trace_path.name},
+        ],
+    }
+    manifest_path = c_root / f"{stem}_stages.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[Stages] Wrote {manifest_path} ({len(manifest['stages'])} stages, {len(sel_frames)} frames)")
+    return manifest_path
+
+
 def process_single_video(
     video_path: Path,
     output_dir: Optional[Path] = None,
@@ -2931,6 +3196,7 @@ def process_single_video(
     skip_existing: bool = False,
     video_stride: int = 4,
     video_fps: float = 50.0,
+    inspect_stages: Optional[str] = None,
 ) -> Path:
     """Process one larval zebrafish rheotaxis video end-to-end."""
     vid = video_path.resolve()
@@ -2942,8 +3208,9 @@ def process_single_video(
     cal_path = c_root / f"{vid.stem}_cal_overlay.png"
     spot_path = c_root / f"{vid.stem}_spotcheck.png"
     trace_path = c_root / f"{vid.stem}_trace_qc.png"
+    stages_json = c_root / f"{vid.stem}_stages.json"
 
-    if skip_existing and csv_path.exists() and (no_video or mp4_path.exists()):
+    if skip_existing and csv_path.exists() and (no_video or mp4_path.exists()) and ((inspect_stages is None) or stages_json.exists()):
         print(f"[Skip] Outputs already exist for {vid.name}")
         return csv_path
 
@@ -2971,6 +3238,20 @@ def process_single_video(
 
     if not no_video:
         render_verification_video(vid, mp4_path, calib, df, video_stride=video_stride, video_fps=video_fps)
+
+    if inspect_stages is not None:
+        export_stage_bundle(
+            vid=vid,
+            c_root=c_root,
+            mp4_path=mp4_path,
+            csv_path=csv_path,
+            calib=calib,
+            df=df,
+            cal_path=cal_path,
+            spot_path=spot_path,
+            trace_path=trace_path,
+            inspect_spec=inspect_stages,
+        )
 
     return csv_path
 
@@ -3017,6 +3298,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes across multiple videos.")
     parser.add_argument("--video-stride", type=int, default=4, help="Frame stride when rendering *_tracked.mp4 (default: 4 = 125 Hz sampled).")
     parser.add_argument("--video-fps", type=float, default=50.0, help="Playback FPS for *_tracked.mp4 (default: 50.0).")
+    parser.add_argument(
+        "--inspect-stages",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Export sequential intermediate stage PNGs and <stem>_stages.json to cache dir ('auto', 'auto:N', or comma-separated source frames).",
+    )
     return parser
 
 
@@ -3434,6 +3722,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 skip_existing=args.skip_existing,
                 video_stride=max(1, int(args.video_stride)),
                 video_fps=float(args.video_fps),
+                inspect_stages=args.inspect_stages,
             )
     else:
         print(f"Processing {len(videos)} videos across {workers} workers...")
@@ -3448,6 +3737,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "skip_existing": args.skip_existing,
                 "video_stride": max(1, int(args.video_stride)),
                 "video_fps": float(args.video_fps),
+                "inspect_stages": args.inspect_stages,
             }
             for v in videos
         ]

@@ -42,8 +42,12 @@ Write all three diagnostics per video (alongside outputs or under `--cache-dir`)
 2. `<stem>_spotcheck.png` — Multi-frame diagnostic montage sampling normal frames, stimulus transitions, extreme postures/rotations, boundaries, occlusions/blinks/flashes, and the largest frame-to-frame jumps.
 3. `<stem>_trace_qc.png` — Full-session time-series QC figure plotting primary biological endpoints, stimulus/flash/struggle bands, and confidence/quality metrics.
 
+#### Optional Sequential Stage Bundle (`--inspect-stages`)
+When requested (or when implementing `--inspect-stages`), accept `none` (default, zero runtime overhead), `auto` (automatic diagnostic frame selection), or comma-separated 0-based frame indices, and write `<cache_dir>/<stem>_stages.json` (`schema_version: "1.0"`) plus per-stage PNG visualizations under `<cache_dir>/<stem>_stages/` so [`utils/review_tracked_video.py`](../utils/review_tracked_video.py) (`Pipeline Stages` tab) can step through the script's own intermediate transformations sequentially:
+- **Strictly additive, descriptive & non-prescriptive:** Stage export must never alter tracking math, inference, smoothing, or CSV outputs. Record whatever logical stages the script actually uses in execution order as `stages: [{id, title, category, description, scope ("session"|"frame"), image|images, metrics}]` alongside top-level `video`, `tracked_video`, `csv_path`, `script`, `assay`, and sampled `frames`. Never constrain or alter algorithm selection to fit fixed stage names.
+
 ### D. CLI & Lazy-Imported `tkinter` GUI
-- **CLI flags:** Support single-file or folder input plus canonical flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride`, `--video-fps`, `--gui`, `--no-gui`.
+- **CLI flags:** Support single-file or folder input plus canonical flags: `--output-dir`, `--cache-dir`, `--no-video`, `--calibrate-only`, `--from-csv`, `--skip-existing`, `--workers`, `--video-stride`, `--video-fps`, `--gui`, `--no-gui` (and optional `--inspect-stages <frames>` for sequential stage-bundle export).
 - **Embedded GUI:** Include a self-contained `tkinter`/`ttk` GUI using **lazy imports** so headless `--no-gui` runs and worker processes never import `tkinter`. Auto-launch the GUI when invoked with no input paths or with `--gui`; run CLI mode directly when paths or `--no-gui` are passed. Provide `Add Videos...`, `Add Folder...` (skipping derived/ignored files and `_tracking_cache/`), `Remove Selected`, `Clear`, output/cache selectors, core option toggles, and subprocess execution with live streamed logs, progress bar, and a clean `Stop` button.
 
 ---
