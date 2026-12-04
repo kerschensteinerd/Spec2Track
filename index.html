@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spec2Track — Compiling Multimodal Specifications into Deterministic Animal-Tracking Software</title>
+  <meta name="description" content="Spec2Track compiles plain-language behavioral assay specifications and 2-3 example videos into standalone, deterministic, CPU-only Python tracking software with zero manual frame labels." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <nav id="site-nav" aria-label="Section navigation">
+    <div class="site-nav-progress" id="nav-progress"></div>
+    <div class="site-nav-inner">
+      <a href="#overview" class="nav-top-btn" title="Back to top" aria-label="Back to top">&uarr;</a>
+      <a href="#overview" class="nav-brand">Spec2Track</a>
+      <div class="nav-links" id="nav-links">
+        <a href="#overview" class="nav-link is-active">Overview</a>
+        <a href="#assays" class="nav-link">10 Assays</a>
+        <a href="#pipeline" class="nav-link">Pipeline</a>
+        <a href="#validation" class="nav-link">Validation</a>
+        <a href="#matrix" class="nav-link">Capability Matrix</a>
+        <a href="#ablation" class="nav-link">Ablation &amp; MLLMs</a>
+        <a href="#ecosystem" class="nav-link">Throughput &amp; Code</a>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <!-- SECTION 1: HERO & OVERVIEW -->
+    <header id="overview" class="hero-header">
+      <div class="wrap-narrow">
+        <div class="hero-badge">Zero-Label Synthesis &middot; Deterministic CPU Runtime &middot; 10 Assays &times; 3 Species</div>
+        <h1>Spec2Track: Compiling Multimodal Specifications into Deterministic Animal-Tracking Software</h1>
+        <p class="hero-subtitle">Replace repetitive per-frame manual labeling and GPU inference with assay-specific classical computer-vision pipelines compiled once from natural-language protocols and 2–3 development videos.</p>
+        <div class="hero-authors">Ji-Kang Chen, Xiayingfang Song, Chin-I Lin, Alaina Bertram, Takeshi Yoshimatsu, Martha Bagnall, Daniel Kerschensteiner</div>
+        <div class="hero-affiliation">Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis</div>
+
+        <div class="button-wrapper">
+          <a href="https://github.com/kerschensteinerd/Spec2Track" class="pill-btn" target="_blank" rel="noopener">GitHub Repository</a>
+          <a href="#assays" class="pill-btn pill-btn-outline">10-Assay Gallery</a>
+          <a href="#pipeline" class="pill-btn pill-btn-outline">7-Stage Inspector</a>
+          <a href="#validation" class="pill-btn pill-btn-outline">2.62M-Frame Benchmarks</a>
+          <a href="#bibtex" class="pill-btn pill-btn-outline">BibTeX</a>
+        </div>
+
+        <div class="tldr-section">
+          <span class="tldr-label">TL;DR</span>
+          Multimodal LLMs inspect 2–3 raw videos and a structured behavioral protocol (<code>spec.md</code>) to synthesize, visually verify, and freeze a deterministic, zero-network Python/OpenCV pipeline for each assay. Once compiled, Spec2Track tracks mice, fat-tailed dunnarts, and larval/adult zebrafish on <strong>1 CPU core at 4.5–1,202 fps</strong> with <strong>SHA-256 bit-identical outputs</strong>, zero manual training labels, and zero out-of-arena or mouse teleport violations across 2.62 million frames.
+        </div>
+
+        <div class="kpi-strip" aria-label="Headline benchmark metrics">
+          <div class="kpi-card">
+            <div class="kpi-value accent">0</div>
+            <div class="kpi-label">Manual training labels<br />or per-video clicks</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">91.9%</div>
+            <div class="kpi-label">Blinded 3-rater A/B win rate<br />on disagreements (n=136)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value accent">0 / 2.62M</div>
+            <div class="kpi-label">OOB snaps &amp; mouse teleports<br />(vs 139,874 raw DLC viol.)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">10 / 10</div>
+            <div class="kpi-label">SHA-256 identical on CPU<br />(4.5–1,202 fps &middot; $0/video)</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="wrap-wide">
+        <div class="progression-wrap">
+          <table class="progression-table" aria-label="Paradigm comparison across behavioral tracking approaches">
+            <thead>
+              <tr>
+                <th style="width: 24%;">
+                  <span class="prog-tag muted">Supervised Networks</span><br />
+                  Custom DLC / SLEAP <span style="font-weight:400;color:var(--ink-3);">(benchmarked here)</span>
+                </th>
+                <th style="width: 26%;">
+                  <span class="prog-tag teal">Vision Foundation Models</span><br />
+                  SuperAnimal &amp; SAM 2.1 <span style="font-weight:400;color:var(--ink-3);">(benchmarked here)</span>
+                </th>
+                <th style="width: 23%;">
+                  <span class="prog-tag plum">Generative Video Models</span><br />
+                  Hochlehnert et al. (2026) <span style="font-weight:400;color:var(--ink-3);">(API ref.)</span>
+                </th>
+                <th class="col-highlight" style="width: 27%;">
+                  <span class="prog-tag blue">Spec2Track (Ours)</span><br />
+                  Compiled Assay Software <span style="font-weight:400;color:var(--blue-dark);">(benchmarked here)</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Annotation &amp; setup:</strong> 120–1,080 hand-labeled frames per camera/species/lighting variant; GPU training required.</td>
+                <td><strong>Zero-shot / 1-click GPU:</strong> Fixed top-view mouse ontology (0% prey; IR &amp; red-LED collapse) or frame-0 clicks + silhouette-only masks (SAM 2.1).</td>
+                <td><strong>Few-shot in-context:</strong> Video generation models learn visual tasks from example clips without weight updates.</td>
+                <td class="col-highlight"><strong>Zero labels, compiled once:</strong> MLLM reads <code>spec.md</code> + 2–3 raw clips to synthesize &amp; verify standalone <code>cv2/numpy/scipy</code> code.</td>
+              </tr>
+              <tr>
+                <td><strong>Runtime &amp; plausibility:</strong> GPU inference; 99,907 raw OOB snaps, 32,341 teleports, and 41.6% pre-intro H-Box phantoms.</td>
+                <td><strong>Runtime &amp; geometry:</strong> 1.08–2.25 fps local M4 / 24–61 fps B300 GPU; lacks 3D arena bounds, blink/flash gating, and drops shelter occlusions (36.1%).</td>
+                <td><strong>Cloud API bottlenecks:</strong> $9.64–$58.06/min API cost, 2–10 s clip caps, stochastic raster video (not 3D world CSVs).</td>
+                <td class="col-highlight"><strong>1-core CPU ($0/video):</strong> 4.5–1,202 fps (10/10 SHA-256 identical), native 3D calibration, Viterbi occlusion bridging, 0 OOB / mouse teleports.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- BESPOKE EDITORIAL FIGURE 1 (Arial + Hairlines + Real Assay Thumbnails) -->
+        <figure id="fig-overview" class="editorial-fig" aria-labelledby="fig1-title">
+          <div class="editorial-fig-head">
+            <h3 id="fig1-title" class="editorial-fig-title">Figure 1 &middot; Two-phase architecture: compile assay intelligence once into frozen deterministic CPU software</h3>
+            <div class="editorial-fig-legend">
+              <span class="leg-item"><span class="leg-dot" style="background: #8c2d64;"></span>One-time MLLM synthesis (no deployment cost)</span>
+              <span class="leg-item"><span class="leg-dot" style="background: #1d4ed8;"></span>Frozen offline CPU runtime (SHA-256 identical)</span>
+            </div>
+          </div>
+
+          <div class="sch-layout">
+            <!-- PHASE 1: COMPILE ONCE -->
+            <div class="sch-phase sch-phase-synth">
+              <div class="sch-phase-tag">
+                <span>Phase 1 &middot; Compile Once per Assay</span>
+                <span class="sch-phase-sub">Structured spec + 2–3 clips &rarr; Visual QC</span>
+              </div>
+
+              <div class="sch-inputs-row">
+                <div class="sch-spec-card">
+                  <div class="sch-card-label">
+                    <span>Behavioral Specification</span>
+                    <code>spec.md</code>
+                  </div>
+                  <pre class="sch-spec-snippet">## 1. Biological Readouts
+- Arena: 45&times;38 cm (or 3D walls)
+- Outputs: torso, nose, cricket
+- Events: blink / flash / capture
+## 3. CV Pipeline &amp; QC Gate
+- 3D pinhole cal + Viterbi DP
+- Inspect --inspect-stages</pre>
+                </div>
+
+                <div class="sch-filmstrip">
+                  <div class="sch-card-label">
+                    <span>Raw Development Clips</span>
+                    <span style="font-size:10px;color:var(--ink-3);font-weight:400;">2–3 videos, 0 labels</span>
+                  </div>
+                  <div class="sch-thumb-grid-3">
+                    <figure class="sch-thumb">
+                      <img src="assets/stages/h_box/raw_input_f136432.jpg" alt="Raw Mouse H-Box frame" data-lightbox="Phase 1 raw input: Mouse H-Box wide-angle IR (Corridor Light ON)" />
+                      <figcaption>Mouse IR</figcaption>
+                    </figure>
+                    <figure class="sch-thumb">
+                      <img src="assets/stages/predation_dunnart/raw_input_f191.jpg" alt="Raw Dunnart predation frame" data-lightbox="Phase 1 raw input: Dunnart-Cricket overhead RGB (pursuit)" />
+                      <figcaption>Dunnart</figcaption>
+                    </figure>
+                    <figure class="sch-thumb">
+                      <img src="assets/stages/zfish_adult_okr/raw_canonical_sync_f198.jpg" alt="Raw Adult Zebrafish OKR frame" data-lightbox="Phase 1 raw input: Adult Zebrafish brightfield" />
+                      <figcaption>Zebrafish</figcaption>
+                    </figure>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sch-v-arrow" aria-hidden="true">
+                <svg width="26" height="20" viewBox="0 0 26 20">
+                  <line x1="13" y1="1" x2="13" y2="15" stroke="#8c2d64" stroke-width="1.3" />
+                  <polyline points="8.5,11 13,16 17.5,11" fill="none" stroke="#8c2d64" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </div>
+
+              <div class="sch-loop-card">
+                <div class="sch-card-label">
+                  <span>Multimodal Code Synthesis &amp; Automated Visual QC Loop (1–2 turns)</span>
+                  <span style="font-size:10px;color:var(--plum);font-weight:600;">cal_overlay + spotcheck_qc</span>
+                </div>
+                <div class="sch-thumb-grid-2">
+                  <figure class="sch-thumb">
+                    <img src="assets/stages/predation_dunnart/arena_calibration_session.jpg" alt="3D pinhole and radial distortion calibration diagnostic" data-lightbox="Automated 3D pinhole + radial distortion calibration diagnostic" />
+                    <figcaption>3D Pinhole Calibration Fit (RMSE &lt; 1.1 px)</figcaption>
+                  </figure>
+                  <figure class="sch-thumb">
+                    <img src="assets/stages/h_box/spotcheck_qc_session.jpg" alt="Multi-frame spotcheck QA montage" data-lightbox="Stratified multi-frame spotcheck QA montage reviewed by MLLM" />
+                    <figcaption>Stratified Spotcheck Montage Review</figcaption>
+                  </figure>
+                </div>
+                <div class="sch-loop-note">MLLM inspects calibration seams, intermediate heatmaps (<code>--inspect-stages</code>), and spotcheck montages to patch edge cases before freezing.</div>
+              </div>
+            </div>
+
+            <!-- COMPILATION BRIDGE -->
+            <div class="sch-bridge">
+              <div class="sch-bridge-badge">Frozen Script</div>
+              <svg width="56" height="24" viewBox="0 0 56 24" aria-hidden="true">
+                <line x1="2" y1="12" x2="49" y2="12" stroke="#1d4ed8" stroke-width="1.6" />
+                <polyline points="43,6.5 51,12 43,17.5" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <div class="sch-bridge-sub">AST-clean<br />0 AI imports</div>
+            </div>
+
+            <!-- PHASE 2: FROZEN CPU DEPLOYMENT -->
+            <div class="sch-phase sch-phase-deploy">
+              <div class="sch-phase-tag">
+                <span>Phase 2 &middot; Offline CPU Deployment</span>
+                <span class="sch-phase-sub">100% classical cv2 / numpy / scipy</span>
+              </div>
+
+              <div class="sch-stage-rail" aria-label="Seven-stage deterministic pipeline">
+                <div class="sch-stage-pill"><span>S1</span>Sync &amp; I/O</div>
+                <div class="sch-stage-pill"><span>S2</span>3D Calib</div>
+                <div class="sch-stage-pill"><span>S3</span>BG Model</div>
+                <div class="sch-stage-pill"><span>S4</span>Detect</div>
+                <div class="sch-stage-pill"><span>S5</span>Anatomy</div>
+                <div class="sch-stage-pill"><span>S6</span>Viterbi DP</div>
+                <div class="sch-stage-pill"><span>S7</span>QC &amp; CSV</div>
+              </div>
+
+              <div class="sch-loop-card" style="flex:1;justify-content:space-between;">
+                <div class="sch-card-label">
+                  <span>Calibrated Metric Trajectories &amp; Verification Overlays (Click any frame to zoom)</span>
+                  <span style="font-size:10px;color:var(--blue-dark);font-weight:600;">4.5–1,202 fps CPU</span>
+                </div>
+                <div class="sch-outputs-grid">
+                  <figure class="sch-thumb">
+                    <img src="assets/stages/h_box/viterbi_schematic_f136432.jpg" alt="Mouse H-Box Viterbi trajectory and rectified schematic" data-lightbox="Frozen output: Mouse H-Box 3D geodesic Viterbi + rectified floor schematic" />
+                    <figcaption>H-Box Rectified 3D Path</figcaption>
+                  </figure>
+                  <figure class="sch-thumb">
+                    <img src="assets/stages/predation_dunnart/joint_viterbi_output_f191.jpg" alt="Dunnart-Cricket hierarchical Viterbi output" data-lightbox="Frozen output: Dunnart-Cricket hierarchical Viterbi + snout bearing" />
+                    <figcaption>Predator Nose + Prey DP</figcaption>
+                  </figure>
+                  <figure class="sch-thumb">
+                    <img src="assets/stages/zfish_adult_okr/tracked_overlay_f198.jpg" alt="Adult Zebrafish bilateral eye chord overlay" data-lightbox="Frozen output: Adult Zebrafish zero-DC ECC + bilateral eye rotation" />
+                    <figcaption>Dual Eye Gaze &amp; Yaw</figcaption>
+                  </figure>
+                </div>
+                <div class="sch-readout-bar">
+                  <span class="sch-readout-pill">Rectified <code>x_cm, y_cm, z_cm</code></span>
+                  <span class="sch-readout-pill">Strict NaN State Gates</span>
+                  <span class="sch-readout-pill">GUI + Review &amp; Edit Tools</span>
+                  <span class="sch-readout-pill">10/10 SHA-256 Identical</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <p class="fig-caption"><strong>Overview schematic.</strong> Instead of paying neural inference or generative-video API costs per video frame, Spec2Track compiles behavioral rules and physical geometry from <code>spec.md</code> + 2–3 development clips into a standalone 7-stage Python script, iteratively refined against calibration diagnostics and spotcheck montages, then frozen for bit-reproducible CPU execution across entire experimental cohorts.</p>
+        </figure>
+      </div>
+    </header>
+
+    <!-- SECTION 2: 10 ASSAYS & INTERACTIVE WIPE SLIDERS -->
+    <section id="assays" class="section section-alt">
+      <div class="wrap-wide">
+        <div class="section-header">
+          <span class="section-eyebrow">01 &middot; Assay Suite &amp; Qualitative Verification</span>
+          <h2>One Compilation Recipe Across 10 Behavioral Assays &amp; 3 Vertebrate / Marsupial Species</h2>
+          <p class="section-lead">Drag any vertical handle below to inspect pixel-aligned <strong>Raw Input &harr; Tracked Overlay</strong> frames in motion, or filter the complete 10-assay library to inspect each assay&rsquo;s <code>@spec.md</code> prompt excerpt and self-calibrated arena wireframe.</p>
+        </div>
+
+        <div class="subhead-row">
+          <h3>Interactive Raw &harr; Tracked Wipe Comparisons</h3>
+          <span class="subhead-hint">Drag handle or use &larr; / &rarr; arrow keys &middot; synchronized H.264 canvas</span>
+        </div>
+        <div id="wipe-grid" class="wipe-grid"></div>
+
+        <div class="filter-bar">
+          <div class="pill-group" id="species-filters" role="group" aria-label="Filter assays by species">
+            <button type="button" class="filter-pill is-active" data-species="all">All Assays (10)</button>
+            <button type="button" class="filter-pill" data-species="mouse">Mice (6)</button>
+            <button type="button" class="filter-pill" data-species="dunnart">Fat-Tailed Dunnart (1)</button>
+            <button type="button" class="filter-pill" data-species="zebrafish">Zebrafish (3)</button>
+          </div>
+          <span class="subhead-hint">Hover or click <code>@spec.md</code> and <code>@cal_overlay</code> chips on any card to inspect artifacts</span>
+        </div>
+
+        <div id="assay-grid" class="assay-grid"></div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: 7-STAGE PIPELINE INSPECTOR -->
+    <section id="pipeline" class="section">
+      <div class="wrap-wide">
+        <div class="section-header">
+          <span class="section-eyebrow">02 &middot; Mechanistic Glass-Box Provenance</span>
+          <h2>Interactive 7-Stage Pipeline Inspector (<code>--inspect-stages</code>)</h2>
+          <p class="section-lead">Every compiled Spec2Track script emits audit-grade intermediate visual artifacts—from camera-shift &amp; 3D distortion calibration to luminance-normalized foreground diffs, anatomical keypoints, and global Viterbi dynamic programming.</p>
+        </div>
+
+        <div class="pipeline-shell">
+          <div class="pipeline-toolbar">
+            <div class="pill-group" id="pipeline-assay-pills" role="group" aria-label="Select flagship assay"></div>
+            <div class="pill-group" id="pipeline-mode-pills" role="group" aria-label="Pipeline display mode">
+              <button type="button" class="seg-btn is-active" data-mode="single">Single Stage</button>
+              <button type="button" class="seg-btn" data-mode="compare">Prev &rarr; Current</button>
+              <button type="button" class="seg-btn" data-mode="grid">All Stages Grid</button>
+            </div>
+          </div>
+          <div class="pipeline-subbar">
+            <div class="pill-group" id="pipeline-frame-pills" role="group" aria-label="Select sampled video frame"></div>
+            <div class="stage-nav-btns">
+              <button type="button" class="filter-pill" id="stage-prev-btn">&larr; Prev Stage</button>
+              <button type="button" class="filter-pill" id="stage-next-btn">Next Stage &rarr;</button>
+            </div>
+          </div>
+          <div class="pipeline-body">
+            <div class="stage-rail" id="stage-rail" role="tablist" aria-label="Pipeline stages"></div>
+            <div class="stage-viewer" id="stage-viewer"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: VALIDATION & PLAUSIBILITY -->
+    <section id="validation" class="section section-alt">
+      <div class="wrap-wide">
+        <div class="section-header">
+          <span class="section-eyebrow">03 &middot; Quantitative &amp; Physical Validation</span>
+          <h2>Human Consensus, 2.62M-Frame Physical Plausibility &amp; Foundation Comparisons</h2>
+          <p class="section-lead">Evaluated against 3 independent human raters (338 stratified frames, 143 blinded A/B disagreement pairs), full-cohort physical constraints across 46 sessions (2,616,022 target-frames), Custom DeepLabCut/SLEAP, SuperAnimal-TopViewMouse, and Meta SAM 2.1.</p>
+        </div>
+
+        <div class="filter-bar">
+          <div class="pill-group" id="validation-tabs" role="tablist" aria-label="Validation benchmark tabs">
+            <button type="button" class="seg-btn is-active" data-val-tab="rater">3-Rater Blinded Validation</button>
+            <button type="button" class="seg-btn" data-val-tab="plausibility">2.62M-Frame Physical Plausibility</button>
+            <button type="button" class="seg-btn" data-val-tab="foundation">4-Way Foundation Comparison</button>
+          </div>
+        </div>
+
+        <!-- Tab 1: 3-Rater Blinded Validation -->
+        <div id="val-panel-rater" class="val-panel">
+          <div class="stat-cards-3">
+            <div class="stat-box blue">
+              <strong>91.9% Majority Win Rate</strong>
+              <span>125/136 decisive A/B disagreement pairs won by Spec2Track (95% CI [86.1–95.4%], p = 1.2&times;10<sup>&minus;25</sup>); 91.7% author-excluded (R2–R3).</span>
+            </div>
+            <div class="stat-box green">
+              <strong>100.0% Looming &middot; 95.9% Pupil Cov.</strong>
+              <span>Wins 42/42 blinded Looming disagreements (Perspex reflections) and boosts Pupil coverage from 34.7% DLC to 93.9% on Tier 2 (95.9% cohort).</span>
+            </div>
+            <div class="stat-box plum">
+              <strong>0.17 cm Cricket &middot; 0.40 cm OF</strong>
+              <span>Matches or beats DLC 3-rater median accuracy on torso/prey while cutting DLC cricket RMSE from 9.59 cm down to 2.33 cm.</span>
+            </div>
+          </div>
+
+          <div class="plot-frame">
+            <img src="assets/plots/tier3_adjudication.svg" alt="Tier 3 blinded 3-rater A/B adjudication forest plot" data-lightbox="Figure 2: Blinded 3-rater A/B adjudication across Predation, Looming, and Pupil disagreements" />
+          </div>
+
+          <h3 style="margin: 18px 0 10px; font-size: 1rem;">Tier 3 Blinded A/B Adjudication on Tracker Disagreements (n = 143 pairs)</h3>
+          <div class="table-scroll" style="margin-bottom: 20px;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Assay</th>
+                  <th class="num">Pairs</th>
+                  <th class="num">Maj. Spec Wins</th>
+                  <th class="num">Maj. DLC Wins</th>
+                  <th class="num">Win Rate (%)</th>
+                  <th class="num">95% Wilson CI</th>
+                  <th class="num">R1 / R2 / R3 (%)</th>
+                  <th class="num">R2–R3 Agreed (%)</th>
+                </tr>
+              </thead>
+              <tbody id="tier3-tbody"></tbody>
+            </table>
+          </div>
+
+          <h3 style="margin: 18px 0 10px; font-size: 1rem;">Tier 2 3-Rater Consensus Coordinate Accuracy (n = 338 frames / 490 target items)</h3>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Assay</th>
+                  <th>Landmark</th>
+                  <th class="num">Unit</th>
+                  <th class="num">Spec2Track Cov.</th>
+                  <th class="num">Spec2Track Med</th>
+                  <th class="num">Spec2Track RMSE</th>
+                  <th class="num">DLC Cov.</th>
+                  <th class="num">DLC Med</th>
+                  <th class="num">DLC RMSE</th>
+                  <th class="num">R2–R3 Noise Med</th>
+                </tr>
+              </thead>
+              <tbody id="tier2-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: Physical Plausibility -->
+        <div id="val-panel-plausibility" class="val-panel" hidden>
+          <div class="stat-cards-3">
+            <div class="stat-box blue">
+              <strong>0.0% Missing &middot; 0 OOB Snaps</strong>
+              <span>Across all 2,616,022 target-frames in 46 sessions, Spec2Track emits zero missing frames and zero out-of-arena detections.</span>
+            </div>
+            <div class="stat-box plum">
+              <strong>0 Mouse / Dunnart Teleports</strong>
+              <span>Compared against 32,341 raw DLC &gt;10 cm teleports, 99,907 OOB frames, and 41.6% pre-introduction H-Box phantom detections.</span>
+            </div>
+            <div class="stat-box green">
+              <strong>No Accuracy–Dropout Trade-Off</strong>
+              <span>Thresholding DLC at L &ge; 0.6 still leaves 1,657 OOB frames &amp; drops 19.9% of all frames; L &ge; 0.95 fails to rescue Looming (8.39% violations).</span>
+            </div>
+          </div>
+
+          <div class="plot-frame">
+            <img src="assets/plots/plausibility_pareto.svg" alt="Confidence-dropout Pareto frontier across 2.62M frames" data-lightbox="Figure 3: Physical plausibility Pareto frontier across 2,616,022 frames" />
+          </div>
+
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Assay / Target</th>
+                  <th>Method</th>
+                  <th class="num">Total Frames</th>
+                  <th class="num">Missing (%)</th>
+                  <th class="num">OOB &gt;1.5 cm</th>
+                  <th class="num">Jumps &gt;10 cm</th>
+                  <th class="num">Violation Rate (%)</th>
+                </tr>
+              </thead>
+              <tbody id="plausibility-tbody"></tbody>
+            </table>
+          </div>
+
+          <details class="ref-figure-details">
+            <summary>Expand full-cohort physical plausibility multi-panel diagnostic image</summary>
+            <img src="assets/images/physical_plausibility_overview.jpg" alt="Full-cohort physical plausibility overview" data-lightbox="Full-cohort 46-session physical plausibility audit across H-Box, Open Field, Looming, and Predation" />
+          </details>
+        </div>
+
+        <!-- Tab 3: Foundation Comparison -->
+        <div id="val-panel-foundation" class="val-panel" hidden>
+          <div class="stat-cards-3">
+            <div class="stat-box blue">
+              <strong>Spec2Track: 5/5 Full &times; 10 Assays</strong>
+              <span>Only system delivering all targets, anatomical geometry, native 3D arena calibration &amp; event gates, zero clicks, and 1-core CPU determinism.</span>
+            </div>
+            <div class="stat-box green">
+              <strong>SuperAnimal-TopViewMouse</strong>
+              <span>Zero-click 0.37 cm pooled predator nose RMSE when mouse/dunnart is unobstructed, but 0% cricket tracking and collapses on IR H-Box (12.5%) &amp; Open Field (21.2%).</span>
+            </div>
+            <div class="stat-box" style="background: var(--amber-soft); border-color: #f3e0b5;">
+              <strong style="color: var(--amber);">Meta SAM 2.1 (1-Click/Target)</strong>
+              <span>Propagates 2-target masks well (98.6% cricket cov., Dist r=0.98) after manual frame-0 clicks, yet lacks nose/tail geometry, blinks, and drops after shelter occlusion (36.1% Looming T2).</span>
+            </div>
+          </div>
+          <p style="font-size: 13.8px; color: var(--ink-2); margin: 0 0 8px;">See <a href="#matrix">Section 04 (Capability Completeness Matrix)</a> immediately below to click and inspect raw benchmark evidence across every assay &times; baseline cell, and <a href="#ecosystem">Section 06</a> for same-machine Apple M4 Max throughput parity (<strong>50&times;–105&times; faster on 1 CPU core</strong> than SAM 2.1 / SuperAnimal on GPU).</p>
+          <details class="ref-figure-details">
+            <summary>Expand qualitative side-by-side comparison frames (Spec2Track vs. DLC vs. SuperAnimal vs. SAM 2.1)</summary>
+            <img src="assets/images/foundation_models_visual_examples.jpg" alt="Qualitative comparison across Spec2Track, Custom DLC, SuperAnimal, and Meta SAM 2.1" data-lightbox="Qualitative failure-mode comparison: Spec2Track vs. Custom DLC, SuperAnimal-TopViewMouse, and Meta SAM 2.1" />
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: CAPABILITY COMPLETENESS MATRIX -->
+    <section id="matrix" class="section">
+      <div class="wrap-wide">
+        <div class="section-header">
+          <span class="section-eyebrow">04 &middot; End-to-End Scope Comparison</span>
+          <h2>10-Assay &times; 4-Method Capability Completeness Matrix</h2>
+          <p class="section-lead">Tracking accuracy is only one requirement of an experimental assay. Click any cell in the heatmap (5 binary capability criteria: Target Detection, Anatomy/Keypoints, 3D Cal/Bounds/Sync, Zero Per-Video Clicks, CPU Determinism) to inspect hardware requirements, manual labels, and empirical failure modes.</p>
+        </div>
+
+        <div class="matrix-layout">
+          <div class="table-scroll">
+            <table class="matrix-table" aria-label="10 assays by 4 tracking methods capability completeness matrix">
+              <thead>
+                <tr>
+                  <th>Behavioral Assay</th>
+                  <th>Spec2Track</th>
+                  <th>Custom DLC / SLEAP</th>
+                  <th>SuperAnimal-TopView</th>
+                  <th>Meta SAM 2.1</th>
+                </tr>
+              </thead>
+              <tbody id="matrix-tbody"></tbody>
+            </table>
+          </div>
+
+          <aside id="matrix-inspector" class="inspector-card" aria-live="polite"></aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 6: PROMPT ABLATION & 5-MLLM CONVERGENCE -->
+    <section id="ablation" class="section section-alt">
+      <div class="wrap-wide">
+        <div class="section-header">
+          <span class="section-eyebrow">05 &middot; Controlled Synthesis Experiments</span>
+          <h2>Prompt-Structure Ablation &amp; 5 Independent Multimodal LLMs</h2>
+          <p class="section-lead">Evaluating 39 complete scripts across <code>minimal</code> vs. <code>structured_v2</code> prompts and 5 independent MLLMs (<strong>Gemini 4 Neon High</strong>, <strong>Opus 5.5</strong>, <strong>GPT-6.2 Sol</strong>, <strong>Kimi-K3.1-Pro</strong>, <strong>glm5.3-flash</strong>) shows zero AI runtime imports (39/39 AST-clean) and architectural convergence at <strong>0.914 Core CV Jaccard</strong> (vs. 0.037 lexical symbol overlap).</p>
+        </div>
+
+        <div class="filter-bar">
+          <div class="pill-group" id="ablation-mode-pills" role="group" aria-label="Ablation view toggle">
+            <button type="button" class="seg-btn is-active" data-ab-mode="arms">Minimal vs. Structured Spec (Turn 0 &rarr; Turn 1)</button>
+            <button type="button" class="seg-btn" data-ab-mode="models">5 Independent MLLMs Generalization</button>
+          </div>
+          <div class="pill-group" id="ablation-assay-pills" role="group" aria-label="Select ablation assay">
+            <button type="button" class="filter-pill is-active" data-ab-assay="h_box">H-Box Foraging</button>
+            <button type="button" class="filter-pill" data-ab-assay="predation_dunnart">Dunnart Predation</button>
+            <button type="button" class="filter-pill" data-ab-assay="zfish_rheotaxis">Zebrafish Rheotaxis</button>
+          </div>
+        </div>
+
+        <div id="ablation-table-wrap" class="val-panel" style="margin-bottom: 18px;"></div>
+
+        <div class="plot-frame">
+          <img src="assets/plots/ablation_cross_mllm.svg" alt="Prompt-structure causal attribution and 5-MLLM held-out H-Box generalization" data-lightbox="Figure 4: Prompt-structure causal attribution across 30 audited operations and 5-MLLM held-out H-Box generalization" />
+        </div>
+
+        <details class="ref-figure-details">
+          <summary>Expand script convergence &amp; cross-model architectural blueprint figures</summary>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin-top: 10px;">
+            <img src="assets/images/script_convergence_overview.jpg" alt="Architectural convergence across 39 Spec2Track scripts" data-lightbox="39-script architectural convergence &amp; causal operation attribution" />
+            <img src="assets/images/cross_model_implementation_blueprint.jpg" alt="Cross-model implementation blueprint across 5 MLLMs" data-lightbox="Cross-model implementation blueprint comparing Gemini 4, Opus 5.5, GPT-6.2 Sol, Kimi-K3.1, and glm5.3-flash" />
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- SECTION 7: THROUGHPUT, ECOSYSTEM, QUICK START & BIBTEX -->
+    <section id="ecosystem" class="section">
+      <div class="wrap-wide">
+        <div class="section-header">
+          <span class="section-eyebrow">06 &middot; Production Runtime &amp; Interactive Tooling</span>
+          <h2>50&times;–105&times; Faster on 1 CPU Core, $0/Video &amp; Human-in-the-Loop QA</h2>
+          <p class="section-lead">After one-time synthesis, Spec2Track runs offline at 4.5–1,202 fps on standard CPU hardware (10/10 SHA-256 bit-identical) and compiles an identical 3-tool interactive workflow into every script.</p>
+        </div>
+
+        <div class="plot-frame">
+          <img src="assets/plots/cpu_throughput.svg" alt="CPU throughput across all 10 scripts and M4 Max parity" data-lightbox="Figure 5: 1-core CPU throughput across all 10 assays and same-machine Apple M4 Max parity vs SAM 2.1 and SuperAnimal" />
+        </div>
+
+        <div class="cost-box">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+            <div>
+              <h3 style="margin:0 0 2px;font-size:1.05rem;">Cohort Runtime, Hardware &amp; API Cost Comparator (30 fps Footage)</h3>
+              <span style="font-size:12.8px;color:var(--ink-3);">Empirical same-machine Apple M4 Max (and NVIDIA B300) wall-clock benchmarks for Spec2Track, Meta SAM 2.1, and SuperAnimal-TopViewMouse alongside published generative video API pricing (Hochlehnert et al., 2026).</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
+              <div class="pill-group" id="cost-presets">
+                <button type="button" class="filter-pill" data-mins="10">10 min</button>
+                <button type="button" class="filter-pill is-active" data-mins="60">1 hour (60 min)</button>
+                <button type="button" class="filter-pill" data-mins="500">10-session cohort (500 min)</button>
+              </div>
+              <label style="font-size:12.5px;color:var(--ink-2);display:inline-flex;align-items:center;gap:5px;">
+                Custom min:
+                <input id="cost-mins-input" type="number" min="1" max="100000" value="60" style="width:74px;padding:4px 7px;border:1px solid var(--line-strong);border-radius:6px;font-family:var(--mono);font-size:12.5px;" />
+              </label>
+            </div>
+          </div>
+          <div class="cost-grid" id="cost-grid"></div>
+          <p class="cost-footnote"><strong>Supervised Pose Networks (Custom DLC / SLEAP, benchmarked here):</strong> Once trained on 120–1,080 manual labels per rig/species/lighting variant, GPU inference is fast, but setup cost repeats whenever arena crops, camera angles, or lighting change and emits high-confidence out-of-arena detections &amp; 41.6% pre-intro H-Box phantoms.</p>
+        </div>
+
+        <div class="subhead-row">
+          <h3>Compiled Into Every Assay Script: 3-Tool Local Ecosystem</h3>
+          <span class="subhead-hint">6/6 ecosystem compliance across structured_v2 vs. 0/6 under minimal prompts</span>
+        </div>
+        <div class="eco-grid">
+          <div class="eco-card">
+            <h3>1. Native <code>tkinter</code> Desktop GUI</h3>
+            <p>No-flags double-click launch opens a non-blocking folder/file queue picker, hardware-auto worker pool, progress telemetry, and CSV + tracked MP4 export.</p>
+            <code>python track_hbox.py</code>
+          </div>
+          <div class="eco-card">
+            <h3>2. <code>review_tracked_video.py</code></h3>
+            <p>Interactive scrubbing viewer synchronizing tracked video overlays with calibrated time-series traces (coordinates, heading, illumination, velocity, state flags).</p>
+            <code>python scripts/review_tracked_video.py</code>
+          </div>
+          <div class="eco-card">
+            <h3>3. <code>edit_tracked_video.py</code></h3>
+            <p>Click-to-correct anatomical coordinates and frame states for rare manual edge-case touches, cleanly recomputing derived kinematics via <code>--from-csv</code>.</p>
+            <code>python track_hbox.py --from-csv &lt;csv&gt;</code>
+          </div>
+        </div>
+
+        <h3 style="margin: 22px 0 8px; font-size: 1rem;">Quick Start CLI (Offline CPU)</h3>
+        <div class="code-block-wrap">
+          <button type="button" class="copy-btn" data-copy-target="quickstart-code">Copy CLI</button>
+          <pre id="quickstart-code"># 1. Clone Spec2Track (MIT License, pure Python + OpenCV/NumPy/SciPy)
+git clone https://github.com/kerschensteinerd/Spec2Track.git &amp;&amp; cd Spec2Track
+pip install -r requirements.txt
+
+# 2. Run any frozen assay pipeline offline on CPU (or launch tkinter GUI with no args)
+python assays/mice/h_box/track_hbox.py path/to/videos/ --workers 4
+
+# 3. Inspect intermediate computer-vision stages or review/edit trajectories
+python assays/dunnart/predation/track_predation_dunnart.py path/to/clip.mp4 --inspect-stages
+python scripts/review_tracked_video.py path/to/clip_tracked.mp4</pre>
+        </div>
+
+        <h3 id="bibtex" style="margin: 22px 0 8px; font-size: 1rem;">BibTeX Citation</h3>
+        <div class="code-block-wrap">
+          <button type="button" class="copy-btn" data-copy-target="bibtex-code">Copy BibTeX</button>
+          <pre id="bibtex-code">@software{chen2026spec2track,
+  author       = {Chen, Ji-Kang and Song, Xiayingfang and Lin, Chin-I and Bertram, Alaina and Yoshimatsu, Takeshi and Bagnall, Martha and Kerschensteiner, Daniel},
+  title        = {{Spec2Track}: Compiling Multimodal Specifications into Deterministic Animal-Tracking Software},
+  year         = {2026},
+  institution  = {Washington University in St. Louis},
+  url          = {https://github.com/kerschensteinerd/Spec2Track},
+  license      = {MIT}
+}</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-smallprint">
+    <div class="wrap-narrow">
+      <p style="margin:0;"><strong>Spec2Track</strong> &middot; Ji-Kang Chen, Xiayingfang Song, Chin-I Lin, Alaina Bertram, Takeshi Yoshimatsu, Martha Bagnall, and Daniel Kerschensteiner &middot; Washington University in St. Louis &middot; Pure static HTML/CSS/JS site (zero external runtime dependencies).</p>
+    </div>
+  </footer>
+
+  <!-- Floating Hover/Click Reference Popover -->
+  <div id="ref-hover-popover" role="dialog" aria-modal="false" aria-hidden="true">
+    <div class="popover-head">
+      <span class="popover-title" id="popover-title">Reference</span>
+      <button type="button" class="popover-close" id="popover-close" aria-label="Close popover">&times;</button>
+    </div>
+    <div id="popover-body"></div>
+  </div>
+
+  <!-- Full-Resolution Image / SVG Lightbox -->
+  <div id="lightbox-modal" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="lightbox-inner">
+      <div class="lightbox-bar">
+        <span class="lightbox-cap" id="lightbox-cap">Figure</span>
+        <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close lightbox">Close (Esc)</button>
+      </div>
+      <img id="lightbox-img" class="lightbox-img" src="" alt="" />
+    </div>
+  </div>
+
+  <script src="assets/data/site_data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
