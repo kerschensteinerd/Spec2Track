@@ -679,7 +679,7 @@
           const isSpec = r.method === "Spec2Track";
           return `
             <tr${isComb ? ' style="background:#f8fafc;font-weight:600;"' : ""}>
-              <td>${escapeHtml(r.assay === "ALL_COMBINED" ? "ALL 46 SESSIONS" : r.assay)}</td>
+              <td>${escapeHtml(r.assay === "ALL_COMBINED" ? "ALL 36 SESSIONS (46 TRACKS)" : r.assay)}</td>
               <td class="${isSpec ? "win-cell" : ""}">${escapeHtml(r.method)}</td>
               <td class="num">${fmtInt(r.n_total)}</td>
               <td class="num ${isSpec ? "win-cell" : ""}">${fmtNum(r.missing_pct, 2)}%</td>
@@ -702,95 +702,6 @@
         });
       });
     }
-  }
-
-  /* ----------------------------------------------------------------------
-   * 7. Interactive Capability Completeness Matrix
-   * -------------------------------------------------------------------- */
-  function initCapabilityMatrix() {
-    const tbody = document.getElementById("matrix-tbody");
-    const inspector = document.getElementById("matrix-inspector");
-    if (!tbody || !inspector) return;
-
-    const rows = DATA.capability_matrix || [];
-    const methodOrder = ["Spec2Track", "Custom DLC / SLEAP", "SuperAnimal-TopViewMouse", "Meta SAM 2.1 (1-click)"];
-    let selected = { assayId: "predation_dunnart", method: "Spec2Track" };
-
-    const scoreClass = (n) => (n >= 5 ? "score-5" : n >= 2 ? "score-2" : n === 1 ? "score-1" : "score-0");
-
-    const renderInspector = () => {
-      const row = rows.find((r) => r.assay_id === selected.assayId) || rows[0];
-      const m = row && row.methods[selected.method];
-      if (!row || !m) return;
-
-      const checks = [
-        ["All Assay Targets Detected", m.det],
-        ["Anatomical Landmarks / Angles", m.anat],
-        ["Native 3D Cal, Bounds & Sync", m.cal],
-        ["Zero Per-Video Clicks", m.zero_click],
-        ["Offline 1-Core CPU Determinism", m.cpu_det],
-      ];
-
-      inspector.innerHTML = `
-        <h3>${escapeHtml(m.method)}</h3>
-        <div class="inspector-sub">${escapeHtml(row.assay_label)} &middot; Score <strong>${m.n_full}/5 Full</strong></div>
-        <div class="cap-badge-list">
-          ${checks
-            .map(
-              ([lbl, status]) => `
-            <div class="cap-row">
-              <span>${escapeHtml(lbl)}</span>
-              <span class="cap-status st-${escapeHtml(status)}">${escapeHtml(status)}</span>
-            </div>`
-            )
-            .join("")}
-        </div>
-        <div class="inspector-meta">
-          <div><strong>Manual training labels:</strong> ${escapeHtml(m.manual_labels)}</div>
-          <div><strong>Per-video prompting:</strong> ${escapeHtml(m.per_video_clicks)}</div>
-          <div><strong>Runtime hardware:</strong> ${escapeHtml(m.runtime_hardware)}</div>
-        </div>
-        <div class="inspector-note"><strong>Verified evidence:</strong> ${escapeHtml(m.evidence_note)}</div>
-      `;
-    };
-
-    const renderTable = () => {
-      tbody.innerHTML = rows
-        .map(
-          (row) => `
-        <tr>
-          <td><strong>${escapeHtml(row.assay_label)}</strong></td>
-          ${methodOrder
-            .map((meth) => {
-              const cell = row.methods[meth];
-              const isSel = selected.assayId === row.assay_id && selected.method === meth;
-              const label = meth === "Custom DLC / SLEAP" && cell.n_full === 0 ? "0/5* (Trained)" : `${cell.n_full}/5`;
-              return `
-                <td>
-                  <button type="button" class="matrix-cell-btn ${scoreClass(cell.n_full)} ${isSel ? "is-selected" : ""}" data-m-assay="${escapeHtml(row.assay_id)}" data-m-method="${escapeHtml(meth)}">
-                    ${escapeHtml(label)}
-                  </button>
-                </td>`;
-            })
-            .join("")}
-        </tr>`
-        )
-        .join("");
-    };
-
-    tbody.addEventListener("click", (e) => {
-      const btn = e.target.closest(".matrix-cell-btn");
-      if (!btn) return;
-      selected = {
-        assayId: btn.getAttribute("data-m-assay"),
-        method: btn.getAttribute("data-m-method"),
-      };
-      renderTable();
-      renderInspector();
-    });
-
-    renderTable();
-    renderInspector();
   }
 
   /* ----------------------------------------------------------------------
@@ -827,7 +738,7 @@
         stage: "Constrains S5 Anatomy & Polarity",
         desc: "Describes anatomical/optical polarity cues, body/organ scale, and kinematic bounds in plain language without naming computer-vision algorithms.",
         excerpt: "- Landmarks: [Torso center + nose | Dual iris chords + 9-pt tail midline]\n- Optical cues: [Dark medial RPE arc vs transparent lateral cornea; pale ears + tapered fat tail]\n- Kinematics: [Max speed/step, smooth pursuit + <=45 deg saccades]",
-        payoff: "Two sentences describing dark RPE vs. transparent cornea eliminated ~30 deg OKR bias without a single labeled frame; pale ears + tail cues resolved dunnart 360-deg heading."
+        payoff: "Two sentences describing dark RPE vs. transparent cornea eliminated medial dark-pigment axis bias (−11.5° on Adult Ex3 f351; 1.41° conjugate RMSE vs. SLEAP) without a single labeled frame; pale ears + tail cues resolved dunnart 360-deg heading."
       },
       {
         num: 4,
@@ -1104,7 +1015,7 @@
         <div class="cost-card">
           <div class="cost-card-title">SuperAnimal-TopViewMouse (Benchmarked)</div>
           <div class="cost-card-val">${fmtDur(supMpsSec)} <span style="font-size:0.82rem;font-weight:500;color:var(--ink-3);">M4 MPS (1.37 fps)</span></div>
-          <div class="cost-card-note">${fmtDur(supB300Sec)} on NVIDIA B300 GPU (61.0 fps); 1.30 fps on M4 CPU. $0 API on owned GPU; fixed top-view mouse ontology (0% prey; IR &amp; red-LED collapse).</div>
+          <div class="cost-card-note">${fmtDur(supB300Sec)} on NVIDIA B300 GPU (61.0 fps); 1.30 fps on M4 CPU. $0 API on owned GPU; top-view mouse model (0.37 cm bright-arena nose; 0% prey &amp; raw red-LED, 12.5–21.2% IR H-Box/OF).</div>
         </div>
         <div class="cost-card">
           <div class="cost-card-title">Generative Video Models (Hochlehnert et al., 2026 API Ref.)</div>
@@ -1181,7 +1092,6 @@
     initAssayGallery();
     initPipelineInspector();
     initValidationSection();
-    initCapabilityMatrix();
     initPromptArchitecture();
     initAblationExplorer();
     initCostComparator();

@@ -18,7 +18,7 @@
         <a href="#assays" class="nav-link">10 Assays</a>
         <a href="#pipeline" class="nav-link">Pipeline</a>
         <a href="#validation" class="nav-link">Validation</a>
-        <a href="#matrix" class="nav-link">Capability Matrix</a>
+        <a href="#comparison" class="nav-link">Paradigm Table</a>
         <a href="#ablation" class="nav-link">Ablation &amp; MLLMs</a>
         <a href="#ecosystem" class="nav-link">Throughput &amp; Code</a>
       </div>
@@ -94,13 +94,13 @@
             <tbody>
               <tr>
                 <td><strong>Annotation &amp; setup:</strong> 120–1,080 hand-labeled frames per camera/species/lighting variant; GPU training required.</td>
-                <td><strong>Zero-shot / 1-click GPU:</strong> Fixed top-view mouse ontology (0% prey; IR &amp; red-LED collapse) or frame-0 clicks + silhouette-only masks (SAM 2.1).</td>
+                <td><strong>Zero-shot / 1-click GPU:</strong> Top-view mouse keypoints (0.37 cm predator nose in clean bright arenas; 0% prey &amp; raw red-LED, 12.5–21.2% IR H-Box/OF) or 1-click silhouette masks (SAM 2.1: 2.00 cm cricket RMSE, no pose).</td>
                 <td><strong>Few-shot in-context:</strong> Video generation models learn visual tasks from example clips without weight updates.</td>
                 <td class="col-highlight"><strong>Zero labels, compiled once:</strong> MLLM reads <code>spec.md</code> + 2–3 raw clips to synthesize &amp; verify standalone <code>cv2/numpy/scipy</code> code.</td>
               </tr>
               <tr>
                 <td><strong>Runtime &amp; plausibility:</strong> GPU inference; 99,907 raw OOB snaps, 32,341 teleports, and 41.6% pre-intro H-Box phantoms.</td>
-                <td><strong>Runtime &amp; geometry:</strong> 1.08–2.25 fps local M4 / 24–61 fps B300 GPU; lacks 3D arena bounds, blink/flash gating, and drops shelter occlusions (36.1%).</td>
+                <td><strong>Runtime &amp; geometry:</strong> 1.08–2.25 fps local M4 / 24–61 fps B300 GPU; lacks 3D arena bounds &amp; flash gating, loses 57.1% of Looming frames after shelter occlusion (36.1% Tier 2 cov.), and shows 0.1–9.1 px cross-hardware drift.</td>
                 <td><strong>Cloud API bottlenecks:</strong> $9.64–$58.06/min API cost, 2–10 s clip caps, stochastic raster video (not 3D world CSVs).</td>
                 <td class="col-highlight"><strong>1-core CPU ($0/video):</strong> 4.5–1,202 fps (10/10 SHA-256 identical), native 3D calibration, Viterbi occlusion bridging, 0 OOB / mouse teleports.</td>
               </tr>
@@ -133,12 +133,12 @@
                     <code>spec.md</code>
                   </div>
                   <pre class="sch-spec-snippet">## 1. Biological Readouts
-- Arena: 45&times;38 cm (or 3D walls)
+- Arena: 45&times;38 cm (35 cm walls)
 - Outputs: torso, nose, cricket
-- Events: blink / flash / capture
-## 3. CV Pipeline &amp; QC Gate
-- 3D pinhole cal + Viterbi DP
-- Inspect --inspect-stages</pre>
+## 3–6. Anatomy, Optics &amp; States
+- Cues: pale ears, tapered tail
+- Do NOT track: wall glare, blinks
+- Absent / blink &rarr; NaN</pre>
                 </div>
 
                 <div class="sch-filmstrip">
@@ -318,7 +318,7 @@
         <div class="section-header">
           <span class="section-eyebrow">03 &middot; Quantitative &amp; Physical Validation</span>
           <h2>Human Consensus, 2.62M-Frame Physical Plausibility &amp; Foundation Comparisons</h2>
-          <p class="section-lead">Evaluated against 3 independent human raters (338 stratified frames, 143 blinded A/B disagreement pairs), full-cohort physical constraints across 46 sessions (2,616,022 target-frames), Custom DeepLabCut/SLEAP, SuperAnimal-TopViewMouse, and Meta SAM 2.1.</p>
+          <p class="section-lead">Evaluated against 3 independent human raters (338 stratified frames, 143 blinded A/B disagreement pairs), full-cohort physical constraints across 36 sessions (46 target-tracks, 2,616,022 target-frames), Custom DeepLabCut/SLEAP, SuperAnimal-TopViewMouse, and Meta SAM 2.1.</p>
         </div>
 
         <div class="filter-bar">
@@ -396,11 +396,11 @@
           <div class="stat-cards-3">
             <div class="stat-box blue">
               <strong>0.0% Missing &middot; 0 OOB Snaps</strong>
-              <span>Across all 2,616,022 target-frames in 46 sessions, Spec2Track emits zero missing frames and zero out-of-arena detections.</span>
+              <span>Across all 2,616,022 target-frames in 36 sessions (46 target-tracks), Spec2Track emits zero missing frames and zero out-of-arena detections.</span>
             </div>
             <div class="stat-box plum">
               <strong>0 Mouse / Dunnart Teleports</strong>
-              <span>Compared against 32,341 raw DLC &gt;10 cm teleports, 99,907 OOB frames, and 41.6% pre-introduction H-Box phantom detections.</span>
+              <span>Compared against 32,341 raw DLC &gt;10 cm teleports, 99,907 OOB frames, and 41.6% pre-introduction H-Box phantom detections (10 Spec2Track cricket steps of 10.1–16.3 cm are verified escape leaps/re-acquisitions, 0 &gt; 20 cm).</span>
             </div>
             <div class="stat-box green">
               <strong>No Accuracy–Dropout Trade-Off</strong>
@@ -431,7 +431,7 @@
 
           <details class="ref-figure-details">
             <summary>Expand full-cohort physical plausibility multi-panel diagnostic image</summary>
-            <img src="assets/images/physical_plausibility_overview.jpg" alt="Full-cohort physical plausibility overview" data-lightbox="Full-cohort 46-session physical plausibility audit across H-Box, Open Field, Looming, and Predation" />
+            <img src="assets/images/physical_plausibility_overview.jpg" alt="Full-cohort physical plausibility overview" data-lightbox="Full-cohort 36-session physical plausibility audit (Manuscript Figure 4)" />
           </details>
         </div>
 
@@ -439,19 +439,19 @@
         <div id="val-panel-foundation" class="val-panel" hidden>
           <div class="stat-cards-3">
             <div class="stat-box blue">
-              <strong>Spec2Track: 5/5 Full &times; 10 Assays</strong>
-              <span>Only system delivering all targets, anatomical geometry, native 3D arena calibration &amp; event gates, zero clicks, and 1-core CPU determinism.</span>
+              <strong>Spec2Track (10/10 Assays Evaluated)</strong>
+              <span>100% arena coverage, 0 out-of-arena or mammal teleports, and native 3D calibration &amp; sync on 1 CPU core ($0/video); coarser morphological Predation nose (1.43 cm RMSE) than learned pose CNNs.</span>
             </div>
             <div class="stat-box green">
-              <strong>SuperAnimal-TopViewMouse</strong>
-              <span>Zero-click 0.37 cm pooled predator nose RMSE when mouse/dunnart is unobstructed, but 0% cricket tracking and collapses on IR H-Box (12.5%) &amp; Open Field (21.2%).</span>
+              <strong>SuperAnimal-TopViewMouse (4/10 Tested)</strong>
+              <span>Best zero-shot predator nose precision (0.37 cm pooled RMSE; 0.51 cm Dunnart torso) in clean bright arenas, but 0% cricket/prey, 0% raw red-LED Looming, 21.2% Open Field &amp; 12.5% H-Box (L &ge; 0.1; 6 assays outside top-view mouse scope).</span>
             </div>
             <div class="stat-box" style="background: var(--amber-soft); border-color: #f3e0b5;">
-              <strong style="color: var(--amber);">Meta SAM 2.1 (1-Click/Target)</strong>
-              <span>Propagates 2-target masks well (98.6% cricket cov., Dist r=0.98) after manual frame-0 clicks, yet lacks nose/tail geometry, blinks, and drops after shelter occlusion (36.1% Looming T2).</span>
+              <strong style="color: var(--amber);">Meta SAM 2.1, 1-Click (3/10 Tested)</strong>
+              <span>Strong zero-shot 2-target prey masks (2.00 cm cricket RMSE, 98.6% cov., Dist r = 0.98) after frame-0 clicks, but silhouette-only (no pose/heading/tail) and drops 57.1% of full-session (63.9% Tier 2) Looming frames after shelter occlusion; 7 assays not benchmarked.</span>
             </div>
           </div>
-          <p style="font-size: 13.8px; color: var(--ink-2); margin: 0 0 8px;">See <a href="#matrix">Section 04 (Capability Completeness Matrix)</a> immediately below to click and inspect raw benchmark evidence across every assay &times; baseline cell, and <a href="#ecosystem">Section 06</a> for same-machine Apple M4 Max throughput parity (<strong>50&times;–105&times; faster on 1 CPU core</strong> than SAM 2.1 / SuperAnimal on GPU).</p>
+          <p style="font-size: 13.8px; color: var(--ink-2); margin: 0 0 8px;">See <a href="#comparison">Section 04 (Factual Paradigm Comparison &mdash; Table 1)</a> immediately below for a side-by-side comparison without binary rubric scoring, and <a href="#ecosystem">Section 06</a> for same-machine Apple M4 Max throughput parity (<strong>50&times;&ndash;105&times; faster on 1 CPU core</strong> than local Apple M4 Max GPU/CPU foundation models).</p>
           <details class="ref-figure-details">
             <summary>Expand qualitative side-by-side comparison frames (Spec2Track vs. DLC vs. SuperAnimal vs. SAM 2.1)</summary>
             <img src="assets/images/foundation_models_visual_examples.jpg" alt="Qualitative comparison across Spec2Track, Custom DLC, SuperAnimal, and Meta SAM 2.1" data-lightbox="Qualitative failure-mode comparison: Spec2Track vs. Custom DLC, SuperAnimal-TopViewMouse, and Meta SAM 2.1" />
@@ -460,32 +460,97 @@
       </div>
     </section>
 
-    <!-- SECTION 5: CAPABILITY COMPLETENESS MATRIX -->
-    <section id="matrix" class="section">
+    <!-- SECTION 5: FACTUAL PARADIGM COMPARISON (TABLE 1) -->
+    <section id="comparison" class="section">
       <div class="wrap-wide">
         <div class="section-header">
-          <span class="section-eyebrow">04 &middot; End-to-End Scope Comparison</span>
-          <h2>10-Assay &times; 4-Method Capability Completeness Matrix</h2>
-          <p class="section-lead">Tracking accuracy is only one requirement of an experimental assay. Click any cell in the heatmap (5 binary capability criteria: Target Detection, Anatomy/Keypoints, 3D Cal/Bounds/Sync, Zero Per-Video Clicks, CPU Determinism) to inspect hardware requirements, manual labels, and empirical failure modes.</p>
+          <span class="section-eyebrow">04 &middot; Factual Paradigm Comparison</span>
+          <h2>Factual Comparison of Behavioral Tracking Paradigms (Manuscript Table 1)</h2>
+          <p class="section-lead">Compares Spec2Track, Custom DLC / SLEAP, SuperAnimal-TopViewMouse, and Meta SAM 2.1 (1-click) strictly across empirically measured cohorts, training provenance, hardware parity, and methodological scope without binary rubric scoring&mdash;explicitly separating untrained or out-of-scope assays from empirical failures.</p>
         </div>
 
-        <div class="matrix-layout">
-          <div class="table-scroll">
-            <table class="matrix-table" aria-label="10 assays by 4 tracking methods capability completeness matrix">
-              <thead>
-                <tr>
-                  <th>Behavioral Assay</th>
-                  <th>Spec2Track</th>
-                  <th>Custom DLC / SLEAP</th>
-                  <th>SuperAnimal-TopView</th>
-                  <th>Meta SAM 2.1</th>
-                </tr>
-              </thead>
-              <tbody id="matrix-tbody"></tbody>
-            </table>
-          </div>
-
-          <aside id="matrix-inspector" class="inspector-card" aria-live="polite"></aside>
+        <div class="progression-wrap">
+          <table class="progression-table" style="min-width: 920px;" aria-label="Factual comparison of behavioral tracking paradigms">
+            <thead>
+              <tr>
+                <th style="width: 16%;">Attribute</th>
+                <th class="col-highlight" style="width: 21%;">
+                  <span class="prog-tag blue">Compiled CPU Specialist</span><br />
+                  Spec2Track
+                </th>
+                <th style="width: 21%;">
+                  <span class="prog-tag muted">Supervised Pose CNNs</span><br />
+                  Custom DLC / SLEAP
+                </th>
+                <th style="width: 21%;">
+                  <span class="prog-tag teal">Zero-Shot Pose FM</span><br />
+                  SuperAnimal-TopViewMouse
+                </th>
+                <th style="width: 21%;">
+                  <span class="prog-tag plum">Zero-Shot VOS Mask</span><br />
+                  Meta SAM 2.1 (1-click)
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Manual Pose Labels</strong></td>
+                <td class="col-highlight"><strong>0</strong></td>
+                <td><strong>2,960–3,320+ frames</strong> across 7/9 reported assays (10 DLC models; 2 zebrafish OKR counts TBD); ~15–18 h manual labeling + ~46–48 h GPU training</td>
+                <td><strong>0</strong> (uses downloaded pretrained weights)</td>
+                <td><strong>0</strong> training labels (uses downloaded <code>hiera-base-plus</code> weights)</td>
+              </tr>
+              <tr>
+                <td><strong>Upfront / Per-Video Input</strong></td>
+                <td class="col-highlight">One-time <code>spec.md</code> + MLLM synthesis + visual review; <strong>0</strong> per-video clicks at batch runtime</td>
+                <td>Hours–days per-assay annotation &amp; retraining across rig/view changes (13 models across 9 assays); <strong>0</strong> per-video clicks post-training</td>
+                <td>Download weights; <strong>0</strong> per-video clicks</td>
+                <td><strong>1–2+ clicks/video</strong> on frame 0 (seeded here from Spec2Track&rsquo;s calibrated coordinates)</td>
+              </tr>
+              <tr>
+                <td><strong>Empirically Evaluated Assays</strong></td>
+                <td class="col-highlight"><strong>10/10</strong> assays across mouse (6), dunnart (1), and zebrafish (3); all 61 real recordings</td>
+                <td><strong>9/10</strong> assays evaluated (H-Box, Open Field, Looming, Pupil, Mouse/Dunnart Predation, Rheotaxis, Larval/Adult OKR); <strong>Pole Descent not trained/tested by lab</strong></td>
+                <td><strong>4/10</strong> top-view mouse/dunnart arenas empirically tested (Mouse/Dunnart Predation, Looming RGB/gray, Open Field, H-Box); remaining 6 assays outside top-view mouse body model</td>
+                <td><strong>3/10</strong> empirically benchmarked (Looming, Mouse Predation, Dunnart Predation); remaining 7 assays <strong>not empirically benchmarked</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Anatomical &amp; Geometric Outputs</strong></td>
+                <td class="col-highlight">Full assay target set + heading, pupil ellipse, eye angles, 9-pt tail; native 2D/3D calibration, arena bounds, &amp; flash/epoch sync compiled per assay</td>
+                <td>Arbitrary learned anatomical keypoints (0 native 3D bounds or flash sync; strong in-domain fine-point precision)</td>
+                <td>Pretrained top-view mouse keypoints (0 cricket/prey, pupil, eye-angle, or zebrafish keypoints; relies on external calibration)</td>
+                <td>Silhouette masks &amp; centroids only (0 nose, heading, eye angles, or tail; relies on external calibration)</td>
+              </tr>
+              <tr>
+                <td><strong>Runtime Speed (Measured)</strong></td>
+                <td class="col-highlight"><strong>1-core M4 Max CPU:</strong> 4.5–1,202 fps (median 76.8 fps); 19-sess cohort <strong>85.5 fps</strong> E2E / <strong>123.5 fps</strong> OLS steady-state</td>
+                <td>GPU practical for training/batch inference; also executes offline on CPU</td>
+                <td><strong>NVIDIA B300:</strong> 61.0 fps &middot; <strong>M4 Max MPS:</strong> 1.31 fps &middot; <strong>M4 Max CPU:</strong> 1.27 fps</td>
+                <td><strong>NVIDIA B300 (bf16):</strong> 24.4 fps &middot; <strong>M4 Max MPS:</strong> 2.24 fps &middot; <strong>M4 Max CPU:</strong> 1.08 fps</td>
+              </tr>
+              <tr>
+                <td><strong>Cross-Run / Cross-Hardware Repeatability</strong></td>
+                <td class="col-highlight"><strong>10/10 exact SHA-256 CSV match</strong> across repeated offline CPU runs (0.00 px diff; 0 RNG/AI imports)</td>
+                <td>Deterministic on fixed hardware/driver; brittle across rig shifts (Pupil 87.4% LE vs. 11.2% RE; Adult/Larval Ex1 collaborator-untracked)</td>
+                <td>3.04–3.46 px median (8.03–9.07 px max) <code>mouse_center</code> shift &amp; up to 0.233 confidence drift (M4 MPS vs. B300)</td>
+                <td>0.12–0.32 px median (1.76–5.07 px max) centroid shift (M4 fp32 vs. B300 bf16) + per-video click sensitivity</td>
+              </tr>
+              <tr>
+                <td><strong>Key Empirical Advantage</strong></td>
+                <td class="col-highlight">100% arena coverage, 0 out-of-arena/phantom mammal detections, $0/video offline CPU batch execution</td>
+                <td>Best learned-model fine nose precision (0.63 cm RMSE on Predation) and arbitrary user-defined keypoints</td>
+                <td>Best zero-shot predator nose precision (0.37 cm pooled RMSE; 0.51 cm Dunnart torso RMSE) in clean bright arenas</td>
+                <td>Zero-shot multi-target prey segmentation (2.00 cm Predation cricket RMSE, 98.6% coverage, Dist r = 0.98)</td>
+              </tr>
+              <tr>
+                <td><strong>Honest Empirical Limitation</strong></td>
+                <td class="col-highlight">Coarser morphological Predation nose (1.43 cm vs. 0.37–0.63 cm); requires domain-accurate natural-language <code>spec.md</code> at compile time</td>
+                <td>Out-of-arena reflections (6.38% Looming L &ge; 0.6), empty-arena phantoms (41.6% H-Box <code>not_present</code>), 9.59 cm cricket RMSE, high retraining burden</td>
+                <td>0% raw red-LED Looming, 21.2% Open Field, 12.5% H-Box coverage (L &ge; 0.1); top-view-mouse locked; misses 11/15 Looming shelter frames even in grayscale</td>
+                <td>Silhouette-only (no pose/heading); loses 57.1% of full-session (63.9% Tier 2) Looming frames after shelter occlusion without a detector wrapper</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -588,7 +653,7 @@
       <div class="wrap-wide">
         <div class="section-header">
           <span class="section-eyebrow">06 &middot; Production Runtime &amp; Interactive Tooling</span>
-          <h2>50&times;–105&times; Faster on 1 CPU Core, $0/Video &amp; Human-in-the-Loop QA</h2>
+          <h2>50&times;&ndash;105&times; Faster on 1 CPU Core (Local Parity), $0/Video &amp; Human-in-the-Loop QA</h2>
           <p class="section-lead">After one-time synthesis, Spec2Track runs offline at 4.5–1,202 fps on standard CPU hardware (10/10 SHA-256 bit-identical) and compiles an identical 3-tool interactive workflow into every script.</p>
         </div>
 
@@ -631,7 +696,7 @@
           <div class="eco-card">
             <h3>2. <code>review_tracked_video.py</code></h3>
             <p>Interactive scrubbing viewer synchronizing tracked video overlays with calibrated time-series traces (coordinates, heading, illumination, velocity, state flags).</p>
-            <code>python scripts/review_tracked_video.py</code>
+            <code>python utils/review_tracked_video.py</code>
           </div>
           <div class="eco-card">
             <h3>3. <code>edit_tracked_video.py</code></h3>
@@ -651,8 +716,8 @@ pip install -r requirements.txt
 python assays/mice/h_box/track_hbox.py path/to/videos/ --workers 4
 
 # 3. Inspect intermediate computer-vision stages or review/edit trajectories
-python assays/dunnart/predation/track_predation_dunnart.py path/to/clip.mp4 --inspect-stages
-python scripts/review_tracked_video.py path/to/clip_tracked.mp4</pre>
+python assays/dunnart/predation/track_predation_dunnart.py path/to/clip.mp4 --inspect-stages auto
+python utils/review_tracked_video.py path/to/clip_tracked.mp4</pre>
         </div>
 
         <h3 id="bibtex" style="margin: 22px 0 8px; font-size: 1rem;">BibTeX Citation</h3>
