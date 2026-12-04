@@ -1018,7 +1018,7 @@
           <div class="cost-card-note">${fmtDur(supB300Sec)} on NVIDIA B300 GPU (61.0 fps); 1.30 fps on M4 CPU. $0 API on owned GPU; top-view mouse model (0.37 cm bright-arena nose; 0% prey &amp; raw red-LED, 12.5–21.2% IR H-Box/OF).</div>
         </div>
         <div class="cost-card">
-          <div class="cost-card-title">Generative Video Models (Hochlehnert et al., 2026 API Ref.)</div>
+          <div class="cost-card-title">Gemini Omni 1.1 &amp; Seedance 2.5 (Hochlehnert et al., 2026)</div>
           <div class="cost-card-val" style="color:var(--ink);">${money(omniUsd)} – ${money(seedHi)}</div>
           <div class="cost-card-note">Published cloud inference rates: Omni 1.1 @ $9.64/min (${money(omniUsd)}) to Seedance 2.5 @ $40.82–$58.06/min (${money(seedLo)}–${money(seedHi)}); 2–10 s clip limit, pixel output only.</div>
         </div>
