@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "Spec2Track: Compiling natural-language assay specifications into frozen, CPU-only behavioral trackers across species"
+title: "Spec2Track: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software"
 message: "If you use Spec2Track in your research, please cite this repository and associated manuscript."
 type: software
 authors:
