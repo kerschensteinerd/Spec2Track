@@ -2,7 +2,7 @@
 
 **From structured assay specifications to frozen, standalone behavioral trackers.**
 
-[Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md) · [License (MIT)](LICENSE) · [Citation](CITATION.cff)
+[Project Page](https://kerschensteinerd.github.io/Spec2Track/) · [Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md) · [License (MIT)](LICENSE) · [Citation](CITATION.cff)
 
 ---
 

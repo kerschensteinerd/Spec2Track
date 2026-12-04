@@ -44,3 +44,6 @@ eval_ablation_*.py
 figure5_*
 *figure5*
 *fig5*
+
+# Local static site staging directory (deployed on orphan gh-pages branch)
+site/
