@@ -9,13 +9,14 @@ Evaluates all 9 Looming sessions (20,436 frames) and 10 Predation sessions
 3D camera calibration models (`track_looming.py`, `track_predation_mouse.py`,
 `track_predation_dunnart.py`):
 
-1. **Tier 2 Accuracy vs. Blinded Human Rater 1** (plus optional `--looming-rater2`
-   and `--predation-rater2` for dual-rater noise floor once Rater 2 finishes).
+1. **Tier 2 Accuracy vs. Blinded 3-Rater Human Consensus** (with author-excluded
+   `R2+R3` sensitivity, `R1`-only audit, and `R2–R3` inter-rater noise floors).
 2. **Full-Session Physical & Contextual Plausibility** (exact same criteria and
    `L in {0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 0.95}` Pareto sweep as
    `eval_physical_plausibility.py`).
-3. **Downstream Biological Endpoints** (`compute_looming_endpoints` and
-   `compute_predation_epochs_and_endpoints`).
+3. **Downstream Biological Endpoints** (`compute_looming_endpoints`,
+   `compute_predation_epochs_and_endpoints`, plus non-circular Tier 2 human-consensus
+   shelter classification F1 and predator–cricket distance concordance).
 4. **Same-Machine / Cluster Throughput & Effort Summary** (Spec2Track CPU-only vs.
    Custom DLC vs. SuperAnimal B300 GPU vs. SAM 2.1 B300 GPU).
 5. **Publication Figures** (`foundation_models_comparison_overview.png` and
@@ -39,6 +40,8 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 import cv2
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch, Polygon
 import numpy as np
 import pandas as pd
 
@@ -469,7 +472,7 @@ def extract_method_arrays(s: Dict[str, Any], method: str, thr: float = 0.0) -> D
 
 
 # ---------------------------------------------------------------------------
-# 1. Tier 2 Evaluation vs Blinded Human Rater 1 (+ optional Rater 2)
+# 1. Tier 2 Evaluation vs Blinded 3-Rater Consensus (+ R2+R3, R1, Noise Floors)
 # ---------------------------------------------------------------------------
 
 def _score_point_errors(px: np.ndarray, py: np.ndarray, hx: np.ndarray, hy: np.ndarray, px_per_cm: np.ndarray) -> Dict[str, Any]:
@@ -497,9 +500,77 @@ def _score_point_errors(px: np.ndarray, py: np.ndarray, hx: np.ndarray, hy: np.n
     }
 
 
+def _compute_tier2_references(
+    merged_df: pd.DataFrame,
+    lm: str,
+    raters: Sequence[str],
+    cohort_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Compute 3-rater consensus, author-excluded R2+R3 midpoint, and per-rater arrays."""
+    mask = np.ones(len(merged_df), dtype=bool) if cohort_mask is None else np.asarray(cohort_mask, dtype=bool)
+    n_c = int(mask.sum())
+
+    r_x: Dict[str, np.ndarray] = {}
+    r_y: Dict[str, np.ndarray] = {}
+    r_v: Dict[str, np.ndarray] = {}
+    for r in raters:
+        rx = pd.to_numeric(merged_df[f"{lm}_x_{r}"], errors="coerce").to_numpy(float)[mask]
+        ry = pd.to_numeric(merged_df[f"{lm}_y_{r}"], errors="coerce").to_numpy(float)[mask]
+        rv = np.isfinite(rx) & np.isfinite(ry)
+        r_x[r] = np.where(rv, rx, np.nan)
+        r_y[r] = np.where(rv, ry, np.nan)
+        r_v[r] = rv
+
+    refs: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    if len(raters) >= 2:
+        xs = np.vstack([r_x[r] for r in raters])
+        ys = np.vstack([r_y[r] for r in raters])
+        n_val = np.sum(np.isfinite(xs) & np.isfinite(ys), axis=0)
+        m_con = n_val >= 2
+        cx = np.full(n_c, np.nan, dtype=float)
+        cy = np.full(n_c, np.nan, dtype=float)
+        if np.any(m_con):
+            cx[m_con] = np.nanmedian(xs[:, m_con], axis=0)
+            cy[m_con] = np.nanmedian(ys[:, m_con], axis=0)
+        refs["consensus_3rater"] = (cx, cy)
+
+    if "rater2" in r_x and "rater3" in r_x:
+        m23 = r_v["rater2"] & r_v["rater3"]
+        cx23 = np.full(n_c, np.nan, dtype=float)
+        cy23 = np.full(n_c, np.nan, dtype=float)
+        if np.any(m23):
+            cx23[m23] = 0.5 * (r_x["rater2"][m23] + r_x["rater3"][m23])
+            cy23[m23] = 0.5 * (r_y["rater2"][m23] + r_y["rater3"][m23])
+        refs["r2_r3_midpoint"] = (cx23, cy23)
+
+    if "rater1" in r_x:
+        refs["rater1"] = (r_x["rater1"], r_y["rater1"])
+
+    return {"refs": refs, "r_x": r_x, "r_y": r_y, "r_v": r_v}
+
+
+def _load_tier2_merged(
+    t2_dir: Path,
+    landmarks: Sequence[str],
+    raters: Sequence[str],
+    r2_override: Optional[Path] = None,
+) -> pd.DataFrame:
+    key_df = pd.read_csv(t2_dir / "tier2_key_DO_NOT_OPEN.csv")
+    merged = key_df.copy()
+    for r in raters:
+        r_path = r2_override if (r == "rater2" and r2_override is not None and r2_override.is_file()) else (t2_dir / f"tier2_human_{r}.csv")
+        if not r_path.is_file():
+            raise FileNotFoundError(f"Missing Tier 2 human rater file: {r_path}")
+        rdf = pd.read_csv(r_path)[["item_id"] + [f"{lm}_{ax}" for lm in landmarks for ax in ("x", "y")]].copy()
+        rename_map = {f"{lm}_{ax}": f"{lm}_{ax}_{r}" for lm in landmarks for ax in ("x", "y")}
+        merged = merged.merge(rdf.rename(columns=rename_map), on="item_id", how="inner")
+    return merged
+
+
 def evaluate_tier2(
     ws: Path,
     sessions: Dict[str, Dict[str, Any]],
+    raters: Sequence[str] = ("rater1", "rater2", "rater3"),
     looming_r2: Optional[Path] = None,
     predation_r2: Optional[Path] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
@@ -518,13 +589,77 @@ def evaluate_tier2(
         ("SAM 2.1 (1-click)", "SAM2", 0.0),
     ]
 
+    def _eval_cohort_landmark(
+        assay_lbl: str,
+        cohort_lbl: str,
+        merged_df: pd.DataFrame,
+        cohort_mask: np.ndarray,
+        lm: str,
+        lm_px_key: str,
+        cache: Dict[Tuple[str, str], Dict[str, Any]],
+        px_cm_all: np.ndarray,
+    ) -> Dict[str, Any]:
+        ref_bundle = _compute_tier2_references(merged_df, lm, raters, cohort_mask)
+        refs = ref_bundle["refs"]
+        r_x, r_y = ref_bundle["r_x"], ref_bundle["r_y"]
+        px_cm_c = px_cm_all[cohort_mask]
+
+        # Extract method pixel predictions aligned to merged_df rows
+        m_preds: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        for label, _, _ in methods_spec:
+            px = np.full(len(merged_df), np.nan, dtype=float)
+            py = np.full(len(merged_df), np.nan, dtype=float)
+            for i, row in merged_df.iterrows():
+                sess_name = str(row["video_folder"])
+                f_idx = int(row["frame"])
+                s = sessions[sess_name]
+                pos = int(np.searchsorted(s["frames"], f_idx))
+                arr = cache[(sess_name, label)][lm_px_key]
+                px[i] = arr[0][pos]
+                py[i] = arr[1][pos]
+            m_preds[label] = (px[cohort_mask], py[cohort_mask])
+
+        out_blk: Dict[str, Any] = {}
+        for tref_name, (hx, hy) in refs.items():
+            out_blk[tref_name] = {}
+            for label, _, _ in methods_spec:
+                px_c, py_c = m_preds[label]
+                st = _score_point_errors(px_c, py_c, hx, hy, px_cm_c)
+                out_blk[tref_name][label] = st
+                rows.append({
+                    "assay": assay_lbl,
+                    "cohort": cohort_lbl,
+                    "landmark": lm,
+                    "truth_ref": tref_name,
+                    "method": label,
+                    **st,
+                })
+
+        # Pairwise inter-rater noise floors
+        nf_blk: Dict[str, Any] = {}
+        for ra, rb, nf_lbl in [
+            ("rater2", "rater3", "Noise floor (R2 vs R3)"),
+            ("rater1", "rater2", "Noise floor (R1 vs R2)"),
+            ("rater1", "rater3", "Noise floor (R1 vs R3)"),
+        ]:
+            if ra in r_x and rb in r_x:
+                st_nf = _score_point_errors(r_x[ra], r_y[ra], r_x[rb], r_y[rb], px_cm_c)
+                nf_blk[f"{ra}_vs_{rb}"] = st_nf
+                rows.append({
+                    "assay": assay_lbl,
+                    "cohort": cohort_lbl,
+                    "landmark": lm,
+                    "truth_ref": "noise_floor",
+                    "method": nf_lbl,
+                    **st_nf,
+                })
+        out_blk["noise_floors"] = nf_blk
+        return out_blk
+
     # --- Looming Tier 2 ---
     loom_t2_dir = ws / "looming/benchmark_results/tier2_blinded"
-    key_l = pd.read_csv(loom_t2_dir / "tier2_key_DO_NOT_OPEN.csv")
-    r1_l = pd.read_csv(loom_t2_dir / "tier2_human_rater1.csv")
-    m_l = key_l.merge(r1_l, on="item_id", how="inner")
+    m_l = _load_tier2_merged(loom_t2_dir, ("mouse_torso", "mouse_head"), raters, looming_r2)
 
-    # Pre-cache method predictions per session
     cache_l: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for sess_name, s in sessions.items():
         if s["assay"] != "looming":
@@ -533,51 +668,22 @@ def evaluate_tier2(
             cache_l[(sess_name, label)] = extract_method_arrays(s, mname, thr)
 
     px_cm_l = pd.to_numeric(m_l["px_per_cm"], errors="coerce").to_numpy(float)
+    mask_l = np.ones(len(m_l), dtype=bool)
     summary_json["looming"] = {}
     for lm in ("mouse_torso", "mouse_head"):
         lm_key = {"mouse_torso": "torso_px", "mouse_head": "head_px"}[lm]
-        hx = pd.to_numeric(m_l[f"{lm}_x"], errors="coerce").to_numpy(float)
-        hy = pd.to_numeric(m_l[f"{lm}_y"], errors="coerce").to_numpy(float)
-        summary_json["looming"][lm] = {}
-        for label, mname, thr in methods_spec:
-            px = np.full(len(m_l), np.nan, dtype=float)
-            py = np.full(len(m_l), np.nan, dtype=float)
-            for i, row in m_l.iterrows():
-                sess_name = str(row["video_folder"])
-                f_idx = int(row["frame"])
-                s = sessions[sess_name]
-                pos = int(np.searchsorted(s["frames"], f_idx))
-                arr = cache_l[(sess_name, label)][lm_key]
-                px[i] = arr[0][pos]
-                py[i] = arr[1][pos]
-            st = _score_point_errors(px, py, hx, hy, px_cm_l)
-            summary_json["looming"][lm][label] = st
-            rows.append({"assay": "Looming", "cohort": "Mouse (n=72)", "landmark": lm, "method": label, **st})
+        summary_json["looming"][lm] = _eval_cohort_landmark(
+            "Looming", "Mouse (n=72)", m_l, mask_l, lm, lm_key, cache_l, px_cm_l
+        )
 
-    # Verify against existing tier2_accuracy_summary.json
+    # Verify against existing tier2_accuracy_summary.json (Rater 1)
     existing_l = json.loads((loom_t2_dir / "tier2_accuracy_summary.json").read_text())
-    assert abs(summary_json["looming"]["mouse_torso"]["Spec2Track"]["rmse_cm"] - existing_l["landmarks"]["mouse_torso"]["spec2track_vs_human1"]["rmse_cm"]) <= 0.001
-    assert abs(summary_json["looming"]["mouse_torso"]["DLC (L>=0.6)"]["rmse_cm"] - existing_l["landmarks"]["mouse_torso"]["dlc_vs_human1"]["rmse_cm"]) <= 0.001
-
-    if looming_r2 is not None and looming_r2.is_file():
-        r2_l = pd.read_csv(looming_r2)
-        m12 = m_l.merge(r2_l, on="item_id", suffixes=("_r1", "_r2"))
-        for lm in ("mouse_torso", "mouse_head"):
-            st_nf = _score_point_errors(
-                pd.to_numeric(m12[f"{lm}_x_r2"], errors="coerce").to_numpy(float),
-                pd.to_numeric(m12[f"{lm}_y_r2"], errors="coerce").to_numpy(float),
-                pd.to_numeric(m12[f"{lm}_x_r1"], errors="coerce").to_numpy(float),
-                pd.to_numeric(m12[f"{lm}_y_r1"], errors="coerce").to_numpy(float),
-                pd.to_numeric(m12["px_per_cm"], errors="coerce").to_numpy(float),
-            )
-            summary_json["looming"][lm]["Human1_vs_Human2"] = st_nf
-            rows.append({"assay": "Looming", "cohort": "Mouse (n=72)", "landmark": lm, "method": "Human1 vs Human2", **st_nf})
+    assert abs(summary_json["looming"]["mouse_torso"]["rater1"]["Spec2Track"]["rmse_cm"] - existing_l["landmarks"]["mouse_torso"]["spec2track_vs_human1"]["rmse_cm"]) <= 0.001
+    assert abs(summary_json["looming"]["mouse_torso"]["rater1"]["DLC (L>=0.6)"]["rmse_cm"] - existing_l["landmarks"]["mouse_torso"]["dlc_vs_human1"]["rmse_cm"]) <= 0.001
 
     # --- Predation Tier 2 ---
     pred_t2_dir = ws / "predation/benchmark_results/tier2_blinded"
-    key_p = pd.read_csv(pred_t2_dir / "tier2_key_DO_NOT_OPEN.csv")
-    r1_p = pd.read_csv(pred_t2_dir / "tier2_human_rater1.csv")
-    m_p = key_p.merge(r1_p, on="item_id", how="inner")
+    m_p = _load_tier2_merged(pred_t2_dir, ("predator_torso", "predator_nose", "cricket"), raters, predation_r2)
 
     cache_p: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for sess_name, s in sessions.items():
@@ -596,45 +702,179 @@ def evaluate_tier2(
     for c_label, c_mask in cohorts:
         summary_json["predation"][c_label] = {}
         for lm in ("predator_torso", "predator_nose", "cricket"):
-            hx = pd.to_numeric(m_p[f"{lm}_x"], errors="coerce").to_numpy(float)
-            hy = pd.to_numeric(m_p[f"{lm}_y"], errors="coerce").to_numpy(float)
-            summary_json["predation"][c_label][lm] = {}
-            for label, mname, thr in methods_spec:
-                px = np.full(len(m_p), np.nan, dtype=float)
-                py = np.full(len(m_p), np.nan, dtype=float)
-                for i, row in m_p.iterrows():
-                    sess_name = str(row["video_folder"])
-                    f_idx = int(row["frame"])
-                    s = sessions[sess_name]
-                    pos = int(np.searchsorted(s["frames"], f_idx))
-                    arr = cache_p[(sess_name, label)][f"{lm}_px"]
-                    px[i] = arr[0][pos]
-                    py[i] = arr[1][pos]
-                st = _score_point_errors(px[c_mask], py[c_mask], hx[c_mask], hy[c_mask], px_cm_p[c_mask])
-                summary_json["predation"][c_label][lm][label] = st
-                rows.append({"assay": "Predation", "cohort": c_label, "landmark": lm, "method": label, **st})
+            summary_json["predation"][c_label][lm] = _eval_cohort_landmark(
+                "Predation", c_label, m_p, c_mask, lm, f"{lm}_px", cache_p, px_cm_p
+            )
 
     existing_p = json.loads((pred_t2_dir / "tier2_accuracy_summary.json").read_text())
-    assert abs(summary_json["predation"]["All (n=80)"]["predator_torso"]["Spec2Track"]["rmse_cm"] - existing_p["landmarks"]["predator_torso"]["spec2track_vs_human1"]["rmse_cm"]) <= 0.001
-    assert abs(summary_json["predation"]["All (n=80)"]["cricket"]["Spec2Track"]["rmse_cm"] - existing_p["landmarks"]["cricket"]["spec2track_vs_human1"]["rmse_cm"]) <= 0.001
-    assert abs(summary_json["predation"]["All (n=80)"]["predator_torso"]["DLC (L>=0.6)"]["rmse_cm"] - existing_p["landmarks"]["predator_torso"]["dlc_vs_human1"]["rmse_cm"]) <= 0.001
+    assert abs(summary_json["predation"]["All (n=80)"]["predator_torso"]["rater1"]["Spec2Track"]["rmse_cm"] - existing_p["landmarks"]["predator_torso"]["spec2track_vs_human1"]["rmse_cm"]) <= 0.001
+    assert abs(summary_json["predation"]["All (n=80)"]["cricket"]["rater1"]["Spec2Track"]["rmse_cm"] - existing_p["landmarks"]["cricket"]["spec2track_vs_human1"]["rmse_cm"]) <= 0.001
+    assert abs(summary_json["predation"]["All (n=80)"]["predator_torso"]["rater1"]["DLC (L>=0.6)"]["rmse_cm"] - existing_p["landmarks"]["predator_torso"]["dlc_vs_human1"]["rmse_cm"]) <= 0.001
 
-    if predation_r2 is not None and predation_r2.is_file():
-        r2_p = pd.read_csv(predation_r2)
-        m12 = m_p.merge(r2_p, on="item_id", suffixes=("_r1", "_r2"))
-        for c_label, c_mask in cohorts:
-            for lm in ("predator_torso", "predator_nose", "cricket"):
-                st_nf = _score_point_errors(
-                    pd.to_numeric(m12[f"{lm}_x_r2"], errors="coerce").to_numpy(float)[c_mask],
-                    pd.to_numeric(m12[f"{lm}_y_r2"], errors="coerce").to_numpy(float)[c_mask],
-                    pd.to_numeric(m12[f"{lm}_x_r1"], errors="coerce").to_numpy(float)[c_mask],
-                    pd.to_numeric(m12[f"{lm}_y_r1"], errors="coerce").to_numpy(float)[c_mask],
-                    pd.to_numeric(m12["px_per_cm"], errors="coerce").to_numpy(float)[c_mask],
-                )
-                summary_json["predation"][c_label][lm]["Human1_vs_Human2"] = st_nf
-                rows.append({"assay": "Predation", "cohort": c_label, "landmark": lm, "method": "Human1 vs Human2", **st_nf})
+    # Verify exact parity against 3-rater consensus table when available
+    mr_csv = ws / "benchmark_results/multirater_consensus/tier2_multirater_table.csv"
+    if mr_csv.is_file() and tuple(raters) == ("rater1", "rater2", "rater3"):
+        mr = pd.read_csv(mr_csv)
+        checks = [
+            ("looming", "mouse_torso", summary_json["looming"]["mouse_torso"]),
+            ("looming", "mouse_head", summary_json["looming"]["mouse_head"]),
+            ("predation", "predator_torso", summary_json["predation"]["All (n=80)"]["predator_torso"]),
+            ("predation", "predator_nose", summary_json["predation"]["All (n=80)"]["predator_nose"]),
+            ("predation", "cricket", summary_json["predation"]["All (n=80)"]["cricket"]),
+        ]
+        for a_k, lm_k, blk in checks:
+            sub_mr = mr[(mr["assay"] == a_k) & (mr["landmark"] == lm_k)]
+            if len(sub_mr):
+                row_mr = sub_mr.iloc[0]
+                assert abs(blk["consensus_3rater"]["Spec2Track"]["rmse_cm"] - float(row_mr["spec2track_rmse_vs_con"])) <= 0.001
+                assert abs(blk["consensus_3rater"]["DLC (L>=0.6)"]["rmse_cm"] - float(row_mr["dlc_rmse_vs_con"])) <= 0.001
+                assert abs(blk["noise_floors"]["rater2_vs_rater3"]["rmse_cm"] - float(row_mr["noise_r2_r3_rmse"])) <= 0.001
 
     return pd.DataFrame(rows), summary_json
+
+
+def _zone_f1_penalizing_untracked(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    labels: Sequence[str] = ("open", "shelter"),
+) -> Tuple[float, float]:
+    """Compute accuracy & macro-F1 over all ground-truth valid frames (untracked counts as FN)."""
+    h_mask = np.isin(y_true, labels)
+    if int(h_mask.sum()) == 0:
+        return float("nan"), float("nan")
+    a = y_true[h_mask]
+    b = y_pred[h_mask]
+    if int(np.isin(b, labels).sum()) == 0:
+        return 0.0, 0.0
+    acc = float(np.mean(a == b))
+    f1s = []
+    for lb in labels:
+        tp = int(np.sum((a == lb) & (b == lb)))
+        fp = int(np.sum((a != lb) & (b == lb)))
+        fn = int(np.sum((a == lb) & (b != lb)))
+        denom = 2 * tp + fp + fn
+        if denom > 0:
+            f1s.append(2.0 * tp / denom)
+    macro_f1 = float(np.mean(f1s)) if f1s else 0.0
+    return round(acc, 4), round(macro_f1, 4)
+
+
+def evaluate_tier2_human_endpoints(
+    ws: Path,
+    sessions: Dict[str, Dict[str, Any]],
+    raters: Sequence[str] = ("rater1", "rater2", "rater3"),
+    looming_r2: Optional[Path] = None,
+    predation_r2: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Non-circular downstream biological endpoints evaluated against 3-rater human consensus."""
+    methods_eval = [
+        ("Spec2Track", "Spec2Track", 0.0),
+        ("DLC_raw", "DLC", 0.0),
+        ("DLC_L>=0.6", "DLC", 0.6),
+        ("SuperAnimal_raw", "SuperAnimal_mc", 0.0),
+        ("SuperAnimal_L>=0.1", "SuperAnimal_mc", 0.1),
+        ("SuperAnimal_L>=0.6", "SuperAnimal_mc", 0.6),
+        ("SAM2.1_1click", "SAM2", 0.0),
+    ]
+
+    # --- 1. Looming Shelter State F1 vs. 3-Rater Human Consensus (n = 72) ---
+    loom_t2_dir = ws / "looming/benchmark_results/tier2_blinded"
+    m_l = _load_tier2_merged(loom_t2_dir, ("mouse_torso",), raters, looming_r2)
+    ref_l = _compute_tier2_references(m_l, "mouse_torso", raters)["refs"]["consensus_3rater"]
+    hx_l, hy_l = ref_l
+
+    h_zone = np.array(["untracked"] * len(m_l), dtype=object)
+    for i, row in m_l.iterrows():
+        if np.isfinite(hx_l[i]) and np.isfinite(hy_l[i]):
+            s = sessions[str(row["video_folder"])]
+            wx, wy = _unproj_safe(s["mod"], s["cal"].params, np.array([hx_l[i]]), np.array([hy_l[i]]), s["z_pred"])
+            d_sh = float(np.hypot(wx[0] - s["shelter_xy"][0], wy[0] - s["shelter_xy"][1]))
+            h_zone[i] = "shelter" if d_sh <= (s["shelter_r_cm"] + 0.8) else "open"
+
+    loom_res: Dict[str, Any] = {
+        "n_consensus": int(np.sum(np.isin(h_zone, ("open", "shelter")))),
+        "n_consensus_shelter": int(np.sum(h_zone == "shelter")),
+        "n_consensus_open": int(np.sum(h_zone == "open")),
+        "methods": {},
+    }
+    for m_lbl, mname, thr in methods_eval:
+        cache_m = {sn: extract_method_arrays(s, mname, thr) for sn, s in sessions.items() if s["assay"] == "looming"}
+        m_zone = np.array(["untracked"] * len(m_l), dtype=object)
+        for i, row in m_l.iterrows():
+            s = sessions[str(row["video_folder"])]
+            pos = int(np.searchsorted(s["frames"], int(row["frame"])))
+            tx = float(cache_m[s["session"]]["torso_cm"][0][pos])
+            ty = float(cache_m[s["session"]]["torso_cm"][1][pos])
+            if np.isfinite(tx) and np.isfinite(ty):
+                d_sh = float(np.hypot(tx - s["shelter_xy"][0], ty - s["shelter_xy"][1]))
+                m_zone[i] = "shelter" if d_sh <= (s["shelter_r_cm"] + 0.8) else "open"
+        acc_all, f1_all = _zone_f1_penalizing_untracked(h_zone, m_zone, ("open", "shelter"))
+        acc_val, f1_val, kap_val = _cohen_kappa_and_f1(h_zone, m_zone, ("open", "shelter"))
+        n_det = int(np.sum(np.isin(m_zone, ("open", "shelter"))))
+        loom_res["methods"][m_lbl] = {
+            "n_valid": n_det,
+            "coverage_pct": round(100.0 * n_det / max(1, loom_res["n_consensus"]), 2),
+            "shelter_acc_all": acc_all,
+            "shelter_f1_all": f1_all,
+            "shelter_acc_valid_only": acc_val,
+            "shelter_f1_valid_only": f1_val,
+            "shelter_kappa_valid_only": kap_val,
+        }
+
+    # --- 2. Predation Predator–Cricket Distance vs. 3-Rater Human Consensus (n = 80) ---
+    pred_t2_dir = ws / "predation/benchmark_results/tier2_blinded"
+    m_p = _load_tier2_merged(pred_t2_dir, ("predator_torso", "cricket"), raters, predation_r2)
+    hpx, hpy = _compute_tier2_references(m_p, "predator_torso", raters)["refs"]["consensus_3rater"]
+    hcx, hcy = _compute_tier2_references(m_p, "cricket", raters)["refs"]["consensus_3rater"]
+
+    h_dist = np.full(len(m_p), np.nan, dtype=float)
+    for i, row in m_p.iterrows():
+        if np.isfinite(hpx[i]) and np.isfinite(hcx[i]):
+            s = sessions[str(row["video_folder"])]
+            pw = _unproj_safe(s["mod"], s["cal"].params, np.array([hpx[i]]), np.array([hpy[i]]), s["z_pred"])
+            cw = _unproj_safe(s["mod"], s["cal"].params, np.array([hcx[i]]), np.array([hcy[i]]), s["z_crick"])
+            h_dist[i] = float(np.hypot(pw[0][0] - cw[0][0], pw[1][0] - cw[1][0]))
+
+    pred_cohorts = [
+        ("All (n=80)", np.ones(len(m_p), dtype=bool)),
+        ("Mouse (n=40)", (m_p["species"].astype(str) == "mouse").to_numpy()),
+        ("Dunnart (n=40)", (m_p["species"].astype(str) == "dunnart").to_numpy()),
+    ]
+    pred_res: Dict[str, Any] = {}
+    for c_lbl, c_mask in pred_cohorts:
+        hv_c = np.isfinite(h_dist) & c_mask
+        pred_res[c_lbl] = {"n_consensus_pairs": int(hv_c.sum()), "methods": {}}
+        for m_lbl, mname, thr in methods_eval:
+            if mname.startswith("SuperAnimal"):
+                pred_res[c_lbl]["methods"][m_lbl] = {"n_valid_pairs": 0, "coverage_pct": 0.0}
+                continue
+            cache_m = {sn: extract_method_arrays(s, mname, thr) for sn, s in sessions.items() if s["assay"] == "predation"}
+            m_dist = np.full(len(m_p), np.nan, dtype=float)
+            for i, row in m_p.iterrows():
+                s = sessions[str(row["video_folder"])]
+                pos = int(np.searchsorted(s["frames"], int(row["frame"])))
+                arr = cache_m[s["session"]]
+                tx, ty = float(arr["predator_torso_cm"][0][pos]), float(arr["predator_torso_cm"][1][pos])
+                cx, cy = float(arr["cricket_cm"][0][pos]), float(arr["cricket_cm"][1][pos])
+                if np.isfinite(tx) and np.isfinite(cx):
+                    m_dist[i] = float(np.hypot(tx - cx, ty - cy))
+            bv = hv_c & np.isfinite(m_dist)
+            nv = int(bv.sum())
+            nh = int(hv_c.sum())
+            if nv >= 3:
+                r_val = safe_pearson(h_dist[bv], m_dist[bv])
+                err = m_dist[bv] - h_dist[bv]
+                pred_res[c_lbl]["methods"][m_lbl] = {
+                    "n_valid_pairs": nv,
+                    "coverage_pct": round(100.0 * nv / max(1, nh), 2),
+                    "dist_pearson_r_vs_consensus": round(float(r_val), 4) if np.isfinite(r_val) else None,
+                    "dist_mae_cm_vs_consensus": round(float(np.mean(np.abs(err))), 4),
+                    "dist_rmse_cm_vs_consensus": round(float(np.sqrt(np.mean(err ** 2))), 4),
+                }
+            else:
+                pred_res[c_lbl]["methods"][m_lbl] = {"n_valid_pairs": nv, "coverage_pct": round(100.0 * nv / max(1, nh), 2)}
+
+    return {"looming": loom_res, "predation": pred_res}
 
 
 # ---------------------------------------------------------------------------
@@ -940,11 +1180,12 @@ def make_overview_figure(
     sweep_df: pd.DataFrame,
     plaus_df: pd.DataFrame,
     ep_df: pd.DataFrame,
+    t2_ep: Dict[str, Any],
     tp_df: pd.DataFrame,
     out_png: Path,
 ) -> None:
-    fig = plt.figure(figsize=(16.5, 11.0), dpi=170)
-    gs = gridspec.GridSpec(2, 2, figure=fig, hspace=0.34, wspace=0.25)
+    fig = plt.figure(figsize=(17.5, 11.4), dpi=170)
+    gs = gridspec.GridSpec(2, 2, figure=fig, hspace=0.35, wspace=0.23)
 
     colors = {
         "Spec2Track": "#1B9E77",
@@ -956,55 +1197,79 @@ def make_overview_figure(
         "SAM 2.1 (1-click)": "#E6AB02",
     }
 
-    # --- Panel A: Tier 2 Accuracy vs Blinded Human Rater 1 ---
+    # --- Panel A: Tier 2 Accuracy vs 3-Rater Human Consensus (All 6 Landmarks) ---
     axA = fig.add_subplot(gs[0, 0])
     tasks = [
-        ("Looming", "Mouse (n=72)", "mouse_torso", "Looming\nMouse Torso"),
-        ("Predation", "Mouse (n=40)", "predator_torso", "Predation\nMouse Torso"),
-        ("Predation", "Dunnart (n=40)", "predator_torso", "Predation\nDunnart Torso"),
+        ("Looming", "Mouse (n=72)", "mouse_torso", "Looming\nTorso"),
+        ("Looming", "Mouse (n=72)", "mouse_head", "Looming\nHead"),
+        ("Predation", "Mouse (n=40)", "predator_torso", "Pred. Mouse\nTorso"),
+        ("Predation", "Dunnart (n=40)", "predator_torso", "Pred. Dunnart\nTorso"),
+        ("Predation", "All (n=80)", "predator_nose", "Predation\nNose"),
         ("Predation", "All (n=80)", "cricket", "Predation\nCricket"),
     ]
     bar_methods = ["Spec2Track", "DLC (L>=0.6)", "SuperAnimal (L>=0.1)", "SAM 2.1 (1-click)"]
     x = np.arange(len(tasks))
     w = 0.19
-    all_vals: List[float] = []
+    y_cap = 4.20
+
+    t2_con = t2_df[t2_df["truth_ref"] == "consensus_3rater"]
+    t2_nf = t2_df[(t2_df["truth_ref"] == "noise_floor") & (t2_df["method"] == "Noise floor (R2 vs R3)")]
+
     bar_records = []
     for mi, m_lbl in enumerate(bar_methods):
         vals, covs = [], []
         for a, c, lm, _ in tasks:
-            sub = t2_df[(t2_df["assay"] == a) & (t2_df["cohort"] == c) & (t2_df["landmark"] == lm) & (t2_df["method"] == m_lbl)]
+            sub = t2_con[(t2_con["assay"] == a) & (t2_con["cohort"] == c) & (t2_con["landmark"] == lm) & (t2_con["method"] == m_lbl)]
             if len(sub) and pd.notna(sub.iloc[0].get("rmse_cm")):
-                v = float(sub.iloc[0]["rmse_cm"])
-                vals.append(v)
+                vals.append(float(sub.iloc[0]["rmse_cm"]))
                 covs.append(float(sub.iloc[0]["coverage_pct"]))
-                all_vals.append(v)
             else:
                 vals.append(np.nan)
                 covs.append(0.0)
         bar_records.append((mi, m_lbl, vals, covs))
 
-    non_outlier_hi = max([v for v in all_vals if v <= 20.0], default=10.0)
-    cap_hi = max(10.5, non_outlier_hi * 1.18) if any(v > 25.0 for v in all_vals) else max(6.0, max(all_vals, default=5.0) * 1.22)
     for mi, m_lbl, vals, covs in bar_records:
         offs = x + (mi - 1.5) * w
-        disp_vals = [min(v, cap_hi * 0.94) if np.isfinite(v) else 0.0 for v in vals]
-        bars = axA.bar(offs, disp_vals, width=w, color=colors[m_lbl], alpha=0.9, label=m_lbl)
+        disp_vals = [min(v, y_cap - 0.12) if np.isfinite(v) else 0.0 for v in vals]
+        bars = axA.bar(offs, disp_vals, width=w, color=colors[m_lbl], alpha=0.90)
         for j, (v, dv, cv_pct, bar) in enumerate(zip(vals, disp_vals, covs, bars)):
             if not np.isfinite(v):
                 bar.set_alpha(0.0)
                 a_task = tasks[j][0]
                 na_txt = "0% det." if (m_lbl.startswith("SuperAnimal") and a_task == "Looming") else "N/A"
-                axA.text(offs[j], cap_hi * 0.015, na_txt, ha="center", va="bottom", fontsize=6.5, color="#555555", rotation=90)
+                axA.text(offs[j], 0.07, na_txt, ha="center", va="bottom", fontsize=6.4, color="#555555", rotation=90)
             else:
-                capped_pfx = ">" if v > cap_hi * 0.94 else ""
-                lbl_txt = f"{capped_pfx}{v:.2f}" if cv_pct >= 99.5 else f"{capped_pfx}{v:.2f}\n({cv_pct:.0f}%)"
-                axA.text(offs[j], dv + cap_hi * 0.014, lbl_txt, ha="center", va="bottom", fontsize=6.8)
-    axA.set_ylim(0, cap_hi * 1.08)
+                is_capped = v > y_cap - 0.15
+                if is_capped:
+                    bx = offs[j]
+                    by = y_cap - 0.50
+                    axA.add_patch(Polygon(
+                        [[bx - w * 0.55, by - 0.09], [bx + w * 0.55, by + 0.03], [bx + w * 0.55, by + 0.15], [bx - w * 0.55, by + 0.03]],
+                        closed=True, facecolor="white", edgecolor="#333333", linewidth=0.7, zorder=5,
+                    ))
+                    lbl_txt = f"{v:.2f}!" if cv_pct >= 99.5 else f"{v:.2f}!\n({cv_pct:.0f}%)"
+                else:
+                    lbl_txt = f"{v:.2f}" if cv_pct >= 99.5 else f"{v:.2f}\n({cv_pct:.0f}%)"
+                axA.text(
+                    offs[j], dv + 0.06, lbl_txt, ha="center", va="bottom", fontsize=6.4, zorder=7,
+                    bbox=dict(boxstyle="square,pad=0.03", facecolor="white", alpha=0.78, edgecolor="none"),
+                )
+
+    # Overlay independent R2-R3 noise floor (RMSE) across each group
+    for j, (a, c, lm, _) in enumerate(tasks):
+        sub_nf = t2_nf[(t2_nf["assay"] == a) & (t2_nf["cohort"] == c) & (t2_nf["landmark"] == lm)]
+        if len(sub_nf) and pd.notna(sub_nf.iloc[0].get("rmse_cm")):
+            nf_v = float(sub_nf.iloc[0]["rmse_cm"])
+            axA.plot([x[j] - 2.05 * w, x[j] + 2.05 * w], [nf_v, nf_v], ls="--", lw=1.45, color="#334155", zorder=5)
+
+    handles_A = [Patch(facecolor=colors[m], alpha=0.90, label=m) for m in bar_methods]
+    handles_A.append(Line2D([0], [0], color="#334155", ls="--", lw=1.45, label="R2–R3 floor (RMSE)"))
+    axA.set_ylim(0, 4.95)
     axA.set_xticks(x)
-    axA.set_xticklabels([t[3] for t in tasks], fontsize=9)
-    axA.set_ylabel("Error vs. Blinded Human Rater 1 (RMSE, cm)")
-    axA.set_title("A. Absolute Accuracy & Coverage vs. Human Truth (Tier 2)", fontweight="bold")
-    axA.legend(frameon=False, fontsize=8, loc="upper left", ncol=2)
+    axA.set_xticklabels([t[3] for t in tasks], fontsize=8.5)
+    axA.set_ylabel("Error vs. 3-Rater Consensus (RMSE, cm)")
+    axA.set_title("A. Absolute Accuracy & Coverage vs. 3-Rater Human Consensus (Tier 2)", fontweight="bold")
+    axA.legend(handles=handles_A, frameon=False, fontsize=7.8, loc="upper left", ncol=3)
     axA.grid(axis="y", alpha=0.25)
 
     # --- Panel B: Physical Plausibility Pareto Curves ---
@@ -1036,16 +1301,18 @@ def make_overview_figure(
     axB.grid(alpha=0.25)
     axB.legend(frameon=False, fontsize=7.5, loc="upper left", ncol=2)
 
-    # --- Panel C: Downstream Biological Endpoints ---
+    # --- Panel C: Full-Session Coverage & Non-Circular Endpoint Fidelity (vs. 3-Rater Truth) ---
     axC = fig.add_subplot(gs[1, 0])
     loom_ep = ep_df[ep_df["assay"] == "Looming"]
     pred_ep = ep_df[ep_df["assay"] == "Predation"]
+    loom_t2_m = t2_ep.get("looming", {}).get("methods", {})
+    pred_t2_m = t2_ep.get("predation", {}).get("All (n=80)", {}).get("methods", {})
 
     ep_bars = [
-        ("Looming\nValid Cov.", "tracked_torso_frac", loom_ep),
-        ("Looming\nShelter F1", "shelter_f1_vs_spec", loom_ep),
-        ("Predation\nTracked Both", "tracked_both_frac", pred_ep),
-        ("Predation\nDist r", "dist_pearson_r_vs_spec", pred_ep),
+        ("Looming\nSession Cov.", "loom_cov"),
+        ("Looming\nShelter F1\n(vs. 3-Rater)", "loom_shelter_f1"),
+        ("Predation\nDual Cov.", "pred_cov"),
+        ("Predation\nDist r\n(vs. 3-Rater)", "pred_dist_r"),
     ]
     c_methods = ["Spec2Track", "DLC_L>=0.6", "SuperAnimal_L>=0.1", "SAM2.1_1click"]
     c_disp = ["Spec2Track", "DLC (L>=0.6)", "SuperAnimal (L>=0.1)", "SAM 2.1 (1-click)"]
@@ -1054,41 +1321,52 @@ def make_overview_figure(
     for mi, (cm, cdl) in enumerate(zip(c_methods, c_disp)):
         vals = []
         notes = []
-        for bname, col_key, df_src in ep_bars:
-            if col_key == "tracked_torso_frac":
-                sub = df_src[df_src["method"] == cm]["tracked_torso_pct"].dropna()
-                vals.append(float(sub.mean()) / 100.0 if len(sub) else np.nan)
-                notes.append("")
-            elif col_key == "tracked_both_frac":
-                sub = df_src[df_src["method"] == cm]["tracked_both_pct"].dropna()
-                vals.append(float(sub.mean()) / 100.0 if len(sub) else np.nan)
-                notes.append("N/A" if not len(sub) else "")
-            elif col_key == "shelter_f1_vs_spec":
-                cov_m = float(df_src[df_src["method"] == cm]["tracked_torso_pct"].mean()) if len(df_src[df_src["method"] == cm]) else 0.0
-                if cov_m < 5.0:
+        for _, mkey in ep_bars:
+            if mkey == "loom_cov":
+                sub = loom_ep[loom_ep["method"] == cm]["tracked_torso_pct"].dropna()
+                v = float(sub.mean()) / 100.0 if len(sub) else np.nan
+                if np.isfinite(v) and v < 0.005:
                     vals.append(np.nan)
                     notes.append("0% det.")
                 else:
-                    sub = df_src[df_src["method"] == cm][col_key].dropna()
-                    vals.append(float(sub.mean()) if len(sub) else np.nan)
+                    vals.append(v)
                     notes.append("")
-            else:
-                sub = df_src[df_src["method"] == cm][col_key].dropna()
-                vals.append(float(sub.mean()) if len(sub) else np.nan)
+            elif mkey == "loom_shelter_f1":
+                rec = loom_t2_m.get(cm, {})
+                if int(rec.get("n_valid", 0)) == 0:
+                    vals.append(np.nan)
+                    notes.append("0% det.")
+                else:
+                    vals.append(float(rec.get("shelter_f1_all", np.nan)))
+                    notes.append("")
+            elif mkey == "pred_cov":
+                sub = pred_ep[pred_ep["method"] == cm]["tracked_both_pct"].dropna()
+                vals.append(float(sub.mean()) / 100.0 if len(sub) else np.nan)
                 notes.append("N/A" if not len(sub) else "")
+            else:
+                rec = pred_t2_m.get(cm, {})
+                rv = rec.get("dist_pearson_r_vs_consensus")
+                if rv is None or not np.isfinite(float(rv)):
+                    vals.append(np.nan)
+                    notes.append("N/A")
+                else:
+                    vals.append(float(rv))
+                    notes.append("")
         offs = xc + (mi - 1.5) * wc
-        bars = axC.bar(offs, np.nan_to_num(vals, nan=0.0), width=wc, color=colors[cdl], alpha=0.9, label=cdl)
+        bars = axC.bar(offs, np.nan_to_num(vals, nan=0.0), width=wc, color=colors[cdl], alpha=0.90)
         for j, (v, nt, bar) in enumerate(zip(vals, notes, bars)):
             if not np.isfinite(v):
                 bar.set_alpha(0.0)
                 axC.text(offs[j], 0.03, nt or "N/A", ha="center", va="bottom", fontsize=6.5, color="#555555", rotation=90)
             else:
                 axC.text(offs[j], v + 0.015, f"{v:.2f}", ha="center", va="bottom", fontsize=7.0)
-    axC.set_ylim(0, 1.15)
+    handles_C = [Patch(facecolor=colors[cdl], alpha=0.90, label=cdl) for cdl in c_disp]
+    axC.set_ylim(0, 1.18)
     axC.set_xticks(xc)
-    axC.set_xticklabels([b[0] for b in ep_bars], fontsize=9)
-    axC.set_ylabel("Mean Score (0–1)")
-    axC.set_title("C. Downstream Biological Endpoint Fidelity & Coverage", fontweight="bold")
+    axC.set_xticklabels([b[0] for b in ep_bars], fontsize=8.8)
+    axC.set_ylabel("Score / Coverage (0–1)")
+    axC.set_title("C. Full-Session Coverage & Non-Circular Endpoint Fidelity (vs. 3-Rater Truth)", fontweight="bold")
+    axC.legend(handles=handles_C, frameon=False, fontsize=7.8, loc="upper right", ncol=2)
     axC.grid(axis="y", alpha=0.25)
 
     # --- Panel D: Throughput & Deployment Hardware (Log Scale) ---
@@ -1303,6 +1581,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Unified 4-way evaluation of Spec2Track, DLC, SuperAnimal, and SAM 2.1.")
     p.add_argument("--workspace-dir", default=".")
     p.add_argument("--foundation-dir", default="benchmark_results/foundation_models")
+    p.add_argument("--raters", nargs="+", default=["rater1", "rater2", "rater3"], help="Blinded human raters to aggregate.")
     p.add_argument("--looming-rater2", default=None)
     p.add_argument("--predation-rater2", default=None)
     args = p.parse_args()
@@ -1310,17 +1589,16 @@ def main() -> None:
     ws = Path(args.workspace_dir).resolve()
     fdir = Path(args.foundation_dir).resolve()
     fdir.mkdir(parents=True, exist_ok=True)
+    raters = tuple(args.raters)
+    l_r2 = Path(args.looming_rater2) if args.looming_rater2 else None
+    p_r2 = Path(args.predation_rater2) if args.predation_rater2 else None
 
     print("[Eval] Loading & calibrating all 19 sessions...")
     sessions = load_all_sessions(ws, fdir)
     print(f"[Eval] Loaded {len(sessions)} sessions.")
 
-    print("[Eval] 1/4 Computing Tier 2 accuracy vs. blinded human truth...")
-    t2_df, t2_json = evaluate_tier2(
-        ws, sessions,
-        Path(args.looming_rater2) if args.looming_rater2 else None,
-        Path(args.predation_rater2) if args.predation_rater2 else None,
-    )
+    print(f"[Eval] 1/4 Computing Tier 2 accuracy vs. blinded human raters {list(raters)}...")
+    t2_df, t2_json = evaluate_tier2(ws, sessions, raters=raters, looming_r2=l_r2, predation_r2=p_r2)
     t2_df.to_csv(fdir / "tier2_foundation_summary.csv", index=False)
     (fdir / "tier2_foundation_summary.json").write_text(json.dumps(_sanitize_json(t2_json), indent=2))
 
@@ -1330,8 +1608,10 @@ def main() -> None:
     sweep_df.to_csv(fdir / "plausibility_foundation_sweep.csv", index=False)
     ps_df.to_csv(fdir / "plausibility_foundation_per_session.csv", index=False)
 
-    print("[Eval] 3/4 Computing downstream biological endpoints...")
+    print("[Eval] 3/4 Computing downstream biological endpoints (full-session + 3-rater Tier 2)...")
     ep_df, ep_json = evaluate_endpoints(sessions)
+    t2_ep = evaluate_tier2_human_endpoints(ws, sessions, raters=raters, looming_r2=l_r2, predation_r2=p_r2)
+    ep_json["tier2_human_endpoints"] = t2_ep
     ep_df.to_csv(fdir / "endpoints_foundation_summary.csv", index=False)
     (fdir / "endpoints_foundation_summary.json").write_text(json.dumps(_sanitize_json(ep_json), indent=2))
 
@@ -1339,7 +1619,7 @@ def main() -> None:
     tp_df = evaluate_throughput(fdir)
     tp_df.to_csv(fdir / "throughput_foundation_summary.csv", index=False)
 
-    make_overview_figure(t2_df, sweep_df, plaus_df, ep_df, tp_df, fdir / "foundation_models_comparison_overview.png")
+    make_overview_figure(t2_df, sweep_df, plaus_df, ep_df, t2_ep, tp_df, fdir / "foundation_models_comparison_overview.png")
     make_visual_examples_figure(ws, sessions, fdir / "foundation_models_visual_examples.png")
     print(f"[Eval] Complete! Results saved to {fdir}")
 

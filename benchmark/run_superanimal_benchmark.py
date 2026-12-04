@@ -126,6 +126,27 @@ def h5_to_flat_csv(h5_path: Path, n_frames: int, csv_path: Path) -> Dict[str, An
     }
 
 
+def _write_grayscale_copy(src_video: Path, dst_video: Path, mode: str) -> None:
+    cap = cv2.VideoCapture(str(src_video))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video for grayscale conversion: {src_video}")
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+    writer = cv2.VideoWriter(str(dst_video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    while True:
+        ok, fr = cap.read()
+        if not ok or fr is None:
+            break
+        if mode == "red":
+            ch = fr[:, :, 2]
+        else:
+            ch = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+        writer.write(cv2.merge([ch, ch, ch]))
+    writer.release()
+    cap.release()
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Run SuperAnimal-TopViewMouse benchmark on Looming & Predation.")
     p.add_argument("--data-root", default=".", help="Root containing looming/ and predation/.")
@@ -135,6 +156,10 @@ def main() -> None:
     p.add_argument("--device", default="auto", help="e.g. cuda:0, auto, mps, cpu.")
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--detector-batch-size", type=int, default=16)
+    p.add_argument("--grayscale", choices=["none", "luma", "red"], default="none", help="Convert video to 3-channel grayscale before inference.")
+    p.add_argument("--video-adapt", action="store_true", default=False, help="Enable SuperAnimal self-supervised video adaptation.")
+    p.add_argument("--detector-epochs", type=int, default=4)
+    p.add_argument("--pose-epochs", type=int, default=4)
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--only", nargs="*", default=None)
     args = p.parse_args()
@@ -176,27 +201,40 @@ def main() -> None:
         shutil.rmtree(tmp_dest, ignore_errors=True)
         tmp_dest.mkdir(parents=True, exist_ok=True)
 
-        print(f"[SuperAnimal] ({idx+1}/{len(items)}) {assay}/{sess}: {vpath.name} ({w}x{h}, {n_frames} frames)")
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        deeplabcut.video_inference_superanimal(
-            [str(vpath)],
-            superanimal_name="superanimal_topviewmouse",
-            model_name=args.model_name,
-            detector_name=args.detector_name,
-            video_adapt=False,
-            max_individuals=1,
-            create_labeled_video=False,
-            plot_trajectories=False,
-            device=args.device,
-            batch_size=args.batch_size,
-            detector_batch_size=args.detector_batch_size,
-            dest_folder=str(tmp_dest),
-        )
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        wall_s = time.perf_counter() - t0
+        print(f"[SuperAnimal] ({idx+1}/{len(items)}) {assay}/{sess}: {vpath.name} ({w}x{h}, {n_frames} frames, gray={args.grayscale}, adapt={args.video_adapt})")
+        tmp_gray_vid: Optional[Path] = None
+        run_vid = vpath
+        if args.grayscale != "none":
+            tmp_gray_vid = Path(f"/tmp/sa_gray_{sess}_{args.grayscale}.mp4")
+            _write_grayscale_copy(vpath, tmp_gray_vid, args.grayscale)
+            run_vid = tmp_gray_vid
+
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            deeplabcut.video_inference_superanimal(
+                [str(run_vid)],
+                superanimal_name="superanimal_topviewmouse",
+                model_name=args.model_name,
+                detector_name=args.detector_name,
+                video_adapt=bool(args.video_adapt),
+                detector_epochs=args.detector_epochs,
+                pose_epochs=args.pose_epochs,
+                max_individuals=1,
+                create_labeled_video=False,
+                plot_trajectories=False,
+                device=args.device,
+                batch_size=args.batch_size,
+                detector_batch_size=args.detector_batch_size,
+                dest_folder=str(tmp_dest),
+            )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            wall_s = time.perf_counter() - t0
+        finally:
+            if tmp_gray_vid is not None and tmp_gray_vid.exists():
+                tmp_gray_vid.unlink(missing_ok=True)
 
         h5s = sorted(tmp_dest.glob("*.h5"))
         if len(h5s) != 1:
@@ -217,7 +255,10 @@ def main() -> None:
             "superanimal_name": "superanimal_topviewmouse",
             "model_name": args.model_name,
             "detector_name": args.detector_name,
-            "video_adapt": False,
+            "grayscale_mode": args.grayscale,
+            "video_adapt": bool(args.video_adapt),
+            "detector_epochs": int(args.detector_epochs) if args.video_adapt else None,
+            "pose_epochs": int(args.pose_epochs) if args.video_adapt else None,
             "device": args.device,
             "gpu_name": gpu_name,
             "batch_size": args.batch_size,
