@@ -794,6 +794,112 @@
   }
 
   /* ----------------------------------------------------------------------
+   * 7b. Interactive Two-Layer Prompt Architecture Explorer
+   * -------------------------------------------------------------------- */
+  function initPromptArchitecture() {
+    const pillsEl = document.getElementById("prompt-sec-pills");
+    const detailEl = document.getElementById("prompt-sec-detail");
+    if (!pillsEl || !detailEl) return;
+
+    const sections = [
+      {
+        num: 1,
+        short: "1. Readout",
+        title: "Section 1 · Biological Readout & Accuracy Priorities",
+        stage: "Constrains S7 Readouts & QC",
+        desc: "Defines exact downstream biological metrics (doorway occupancy, eye constriction, slow-phase OKR gain, escape latency, predation bearing) and specifies which transitions or spatial boundaries must survive tracking error.",
+        excerpt: "- Assay: [Species, prep & task]\n- Primary metrics: [e.g., conjugate_eye_angle_deg = 0.5*(L+R); zone_pct]\n- Where accuracy matters: [corridor doors, capture contact, corneal arcs]",
+        payoff: "Keeps synthesis anchored to biological validity rather than chasing average pixel RMSE that fails at narrow doorways or brief strike instants."
+      },
+      {
+        num: 2,
+        short: "2. Recordings & Seals",
+        title: "Section 2 · Recordings, Raw-Input Rules & Held-Out Split",
+        stage: "Constrains S1 I/O & Auto-Adaptation",
+        desc: "Lists 1–4 representative development clips, enforces strict raw-input filters (e.g., .avi only, ignore companion .mp4 or *DLC* overlays), documents cross-session rig variations, and seals held-out test videos.",
+        excerpt: "- Raw-input exclusion: [Read raw .avi only; skip *_tracked.*, *DLC*]\n- Must auto-adapt: [2x magnification shifts (IOD), camera crops, brightness drift]\n- Held-out videos: [Sealed paths — untouched until frozen]",
+        payoff: "Prevents circular tuning on baked-in tracker overlays or leaked validation sessions and forces scale invariance on Turn 0."
+      },
+      {
+        num: 3,
+        short: "3. Target Anatomy",
+        title: "Section 3 · Target Anatomy, Landmarks & Kinematics",
+        stage: "Constrains S5 Anatomy & Polarity",
+        desc: "Describes anatomical/optical polarity cues, body/organ scale, and kinematic bounds in plain language without naming computer-vision algorithms.",
+        excerpt: "- Landmarks: [Torso center + nose | Dual iris chords + 9-pt tail midline]\n- Optical cues: [Dark medial RPE arc vs transparent lateral cornea; pale ears + tapered fat tail]\n- Kinematics: [Max speed/step, smooth pursuit + <=45 deg saccades]",
+        payoff: "Two sentences describing dark RPE vs. transparent cornea eliminated ~30 deg OKR bias without a single labeled frame; pale ears + tail cues resolved dunnart 360-deg heading."
+      },
+      {
+        num: 4,
+        short: "4. Optics & Axes",
+        title: "Section 4 · Camera Optics, Calibration & Coordinate Conventions",
+        stage: "Constrains S2 3D Calibration & Signs",
+        desc: "Supplies metric arena dimensions, target plane height Z, movable landmarks, spatial origin (+X, +Y, +Z), angular zero reference (+CCW/-CW), and dorsal left/right eye handedness.",
+        excerpt: "- Dimensions: [e.g., 45x38 cm floor, 35 cm walls; target plane Z = 1.5 cm]\n- Viewpoint: [Overhead wide-angle distortion | Tilted checkerboard RGB]\n- Convention: [Origin bottom-left, +Y up, 0 deg = +X, +CCW, anatom. L/R eye]",
+        payoff: "Stating axis orientation and anatomical handedness eliminated persistent +Y inversions (20.6 cm dunnart nose error and 25.3 mm / 0% handedness zebrafish errors under minimal prompts)."
+      },
+      {
+        num: 5,
+        short: "5. Distractors",
+        title: "Section 5 · Illumination, Epochs & Known Distractors",
+        stage: "Constrains S3 BG & S4 Masking",
+        desc: "Catalogs base illumination, protocol switches (Light ON/OFF, flow onset, sync flashes), and visual artifacts the tracker must explicitly exclude ('Do NOT Track').",
+        excerpt: "- Epochs/sync: [Light blocks | t=10 s flow onset | Mirror looming flash]\n- Do NOT track: [Perspex wall reflections, IR corneal glints, rolling-shutter half-flashes, woven-mesh meniscus stripes, agarose bubbles]",
+        payoff: "Guided automatic floor-bound and corneal-glint rejection—driving 42/42 Looming Tier 3 wins and boosting Pupil coverage from 34.7% (DLC) to 93.9%."
+      },
+      {
+        num: 6,
+        short: "6. State Machine",
+        title: "Section 6 · Edge-Case State Machine (NaN vs. Inferred)",
+        stage: "Constrains S6 Viterbi & NaN Gates",
+        desc: "Maps every visibility regime to an explicit tracking_state and coordinate policy so unmeasurable events emit NaN while brief occlusions are bridged coherently.",
+        excerpt: "| Event               | State               | Coordinate Policy         |\n| Blink / Sync flash  | blink / flash       | NaN (no interpolation)    |\n| Absent / Outside    | not_present         | NaN (suppress overlay)    |\n| Capture / Shelter   | occluded / occ_pred | Predator head / DP bridge |",
+        payoff: "Eliminated the 41.6% pre-introduction H-Box phantom rate and blocked fabricated measurements across eyelid blinks, flashes, and struggles."
+      },
+      {
+        num: 7,
+        short: "7. Outputs & QC",
+        title: "Section 7 · Assay Outputs & Acceptance Tolerances",
+        stage: "Constrains S7 CSV, Video & QA",
+        desc: "Specifies domain CSV column names with physical units, multi-panel verification movie layout (--video-stride for >60 fps), and objective self-QC acceptance gates.",
+        excerpt: "- Domain CSV: [x_cm, y_cm, zone | left_eye_rel_deg, tail_tip_angle_deg]\n- Movie layout: [Full frame + stabilized 2x zoom HUD, --video-stride 5]\n- QC gates: [Cal RMSE < 1.5 px, 0 OOB frames, 100% handedness invariant]",
+        payoff: "Ensured uniform schema compatibility across review_tracked_video.py, edit_tracked_video.py (--from-csv), and automated regression checks."
+      }
+    ];
+
+    let activeNum = 3; // Highlight optical cues / anatomy insight by default
+
+    const render = () => {
+      pillsEl.innerHTML = sections
+        .map(
+          (s) =>
+            `<button type="button" class="prompt-sec-pill ${s.num === activeNum ? "is-active" : ""}" data-sec-num="${s.num}" role="tab" aria-selected="${s.num === activeNum}">${escapeHtml(s.short)}</button>`
+        )
+        .join("");
+
+      const cur = sections.find((s) => s.num === activeNum) || sections[0];
+      detailEl.innerHTML = `
+        <div class="prompt-sec-head">
+          <h4 class="prompt-sec-title">${escapeHtml(cur.title)}</h4>
+          <span class="prompt-stage-tag">${escapeHtml(cur.stage)}</span>
+        </div>
+        <p class="prompt-sec-desc">${escapeHtml(cur.desc)}</p>
+        <pre class="prompt-excerpt-pre">${escapeHtml(cur.excerpt)}</pre>
+        <div class="prompt-payoff"><strong>Empirical payoff:</strong> ${escapeHtml(cur.payoff)}</div>
+      `;
+    };
+
+    pillsEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-sec-num]");
+      if (!btn) return;
+      activeNum = Number(btn.getAttribute("data-sec-num"));
+      render();
+    });
+
+    render();
+  }
+
+  /* ----------------------------------------------------------------------
    * 8. Prompt Ablation & 5-MLLM Convergence Explorer
    * -------------------------------------------------------------------- */
   function initAblationExplorer() {
@@ -1076,6 +1182,7 @@
     initPipelineInspector();
     initValidationSection();
     initCapabilityMatrix();
+    initPromptArchitecture();
     initAblationExplorer();
     initCostComparator();
     initCopyButtons();

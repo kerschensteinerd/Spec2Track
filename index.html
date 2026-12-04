@@ -494,9 +494,65 @@
     <section id="ablation" class="section section-alt">
       <div class="wrap-wide">
         <div class="section-header">
-          <span class="section-eyebrow">05 &middot; Controlled Synthesis Experiments</span>
-          <h2>Prompt-Structure Ablation &amp; 5 Independent Multimodal LLMs</h2>
-          <p class="section-lead">Evaluating 39 complete scripts across <code>minimal</code> vs. <code>structured_v2</code> prompts and 5 independent MLLMs (<strong>Gemini 4 Neon High</strong>, <strong>Opus 5.5</strong>, <strong>GPT-6.2 Sol</strong>, <strong>Kimi-K3.1-Pro</strong>, <strong>glm5.3-flash</strong>) shows zero AI runtime imports (39/39 AST-clean) and architectural convergence at <strong>0.914 Core CV Jaccard</strong> (vs. 0.037 lexical symbol overlap).</p>
+          <span class="section-eyebrow">05 &middot; Prompt Architecture &amp; Synthesis Ablations</span>
+          <h2>Specify Physics, Not Algorithms: Two-Layer Prompts &amp; 5-MLLM Convergence</h2>
+          <p class="section-lead">Spec2Track separates an assay-invariant engineering contract from a lean 7-section domain specification—constraining geometry, optics, and state policies without prescribing CV solvers. Evaluating 39 complete scripts across <code>minimal</code> vs. <code>structured_v2</code> prompts and 5 independent MLLMs (<strong>Gemini 4 Neon High</strong>, <strong>Opus 5.5</strong>, <strong>GPT-6.2 Sol</strong>, <strong>Kimi-K3.1-Pro</strong>, <strong>glm5.3-flash</strong>) yields 39/39 AST-clean scripts and converges at <strong>0.914 Core CV Jaccard</strong> (vs. 0.037 lexical symbol overlap).</p>
+        </div>
+
+        <!-- TWO-LAYER PROMPT ARCHITECTURE EXPLORER -->
+        <div id="prompt-architecture" class="editorial-fig prompt-arch-card">
+          <div class="editorial-fig-head">
+            <h3 class="editorial-fig-title">Two-Layer Prompt Architecture &middot; Separate fixed engineering rules from assay-specific experimental physics</h3>
+            <span class="prompt-audit-pill">0 CV solver names across 10 spec.md + 7 ablation prompts</span>
+          </div>
+
+          <div class="prompt-arch-grid">
+            <div class="prompt-layer-box prompt-layer-domain">
+              <div class="sch-phase-tag" style="color: var(--plum);">
+                <span>Layer 2 &middot; Domain Assay Spec (<code>spec.md</code>)</span>
+                <span class="sch-phase-sub">Written by biologist &middot; Click Sections 1–7</span>
+              </div>
+              <div id="prompt-sec-pills" class="prompt-sec-pills" role="tablist" aria-label="Seven assay specification sections"></div>
+              <div id="prompt-sec-detail" class="prompt-sec-panel" aria-live="polite"></div>
+            </div>
+
+            <div class="prompt-layer-box prompt-layer-proto">
+              <div class="sch-phase-tag" style="color: var(--blue-dark);">
+                <span>Layer 1 &middot; Fixed Development Protocol</span>
+                <span class="sch-phase-sub">Reused verbatim across all assays</span>
+              </div>
+              <ul class="proto-list">
+                <li class="proto-item"><strong>1. Compilation Mandate:</strong> Produce a single deterministic CPU script using only <code>cv2</code>, <code>numpy</code>, <code>scipy</code>, <code>pandas</code>, <code>matplotlib</code>, <code>pillow</code> &mdash; zero LLM or network runtime calls.</li>
+                <li class="proto-item"><strong>2. Inspect-First &amp; Seals:</strong> Visually inspect start/mid/end frames across lighting states before coding; ignore derived <code>*DLC*</code> / <code>*_tracked.*</code> files; keep held-out videos strictly untouched.</li>
+                <li class="proto-item"><strong>3. Physical-First Priors:</strong> Express kernels and bounds in physical units (<code>cm</code>, <code>mm</code>, <code>IOD</code>), apply glare-robust 3D calibration, build epoch backgrounds, maintain temporal continuity, and enforce <code>NaN</code> state gates.</li>
+                <li class="proto-item"><strong>4. Ecosystem &amp; GUI Contract:</strong> Emit unit-suffixed CSVs, portable <code>mp4v</code> movies with <code>--from-csv</code>, 3 QC artifacts (<code>_cal_overlay</code>, <code>_spotcheck</code>, <code>_trace_qc</code>), optional <code>--inspect-stages</code>, and a lazy <code>tkinter</code> GUI.</li>
+                <li class="proto-item"><strong>5. Self-Verification &amp; Feedback Loop:</strong> Audit calibration RMSE, zero OOB frames, and jump counts across all dev videos; resolve timestamped review feedback in general logic (no frame-specific hacks).</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="prompt-audit-foot">
+            <span><strong>Non-prescriptive audit:</strong> Programmatic whole-word checks confirm <strong>0 occurrences</strong> of <code>viterbi</code>, <code>beam</code>, <code>soft_l1</code>, <code>ransac</code>, <code>distanceTransform</code>, <code>savgol</code>, <code>fitEllipse</code>, <code>pca</code>, <code>kalman</code>, or <code>geodesic</code> across all 10 canonical <code>spec.md</code> specs and all 7 ablation prompts.</span>
+            <div class="prompt-links-row">
+              <a href="https://github.com/kerschensteinerd/Spec2Track/blob/main/prompts/spec2track_assay_prompt.md" target="_blank" rel="noopener">spec2track_assay_prompt.md &rarr;</a>
+              <a href="https://github.com/kerschensteinerd/Spec2Track/blob/main/prompts/spec2track_development_protocol.md" target="_blank" rel="noopener">spec2track_development_protocol.md &rarr;</a>
+            </div>
+          </div>
+
+          <details class="ref-figure-details" style="margin-top: 12px;">
+            <summary>Expand copyable 7-section <code>spec.md</code> starter template</summary>
+            <div class="code-block-wrap" style="margin: 10px 0 0;">
+              <button type="button" class="copy-btn" data-copy-target="spec-skeleton-code">Copy Template</button>
+              <pre id="spec-skeleton-code"># Spec2Track Assay Specification: [Assay Name]
+## 1. Biological Readout &amp; Accuracy Priorities (primary metrics &amp; failure-sensitive regions)
+## 2. Recordings, Raw-Input Rules &amp; Held-Out Split (dev clips, raw extensions, cross-session shifts)
+## 3. Target Anatomy, Landmarks &amp; Kinematics (optical/anatomical polarity cues &amp; physical size)
+## 4. Camera Optics, Spatial Calibration &amp; Coordinate Conventions (3D dimensions, Z-plane, origin, +CCW)
+## 5. Illumination, Stimuli/Epochs &amp; Known Distractors ("Do NOT Track": reflections, glare, flashes)
+## 6. Edge-Case State Machine (visible | not_present/blink/flash-&gt;NaN | occluded-&gt;DP | partial)
+## 7. Assay-Specific Outputs &amp; Acceptance Tolerances (CSV columns/units, movie layout, RMSE/OOB gates)</pre>
+            </div>
+          </details>
         </div>
 
         <div class="filter-bar">
