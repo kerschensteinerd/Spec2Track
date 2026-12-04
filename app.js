@@ -892,7 +892,7 @@
                     const isStr = r.arm === "structured_v2";
                     return `
                       <tr${isStr && r.turn === 1 ? ' style="background:#f0f5ff;"' : ""}>
-                        <td><strong>${escapeHtml(r.arm === "minimal" ? "Minimal Prompt" : "Structured v2")}</strong> &middot; Turn ${r.turn}</td>
+                        <td><strong>${escapeHtml(r.arm === "minimal" ? "Minimal" : "Structured")}</strong> &middot; Turn ${r.turn}</td>
                         <td class="num">${fmtInt(r.script_lines)}</td>
                         <td class="num ${r.ecosystem_score_of_6 === 6 ? "win-cell" : ""}">${r.ecosystem_score_of_6}/6</td>
                         <td class="num">${fmtNum(r.cpu_fps, 1)}</td>
