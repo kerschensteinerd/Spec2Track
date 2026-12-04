@@ -3,12 +3,30 @@ title: "Spec2Track: Compiling natural-language assay specifications into frozen,
 message: "If you use Spec2Track in your research, please cite this repository and associated manuscript."
 type: software
 authors:
+  - family-names: Chen
+    given-names: Ji-Kang
+    affiliation: Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis
+  - family-names: Song
+    given-names: Xiayingfang
+    affiliation: Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis
+  - family-names: Lin
+    given-names: Chin-I
+    affiliation: Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis
+  - family-names: Bertram
+    given-names: Alaina
+    affiliation: Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis
+  - family-names: Yoshimatsu
+    given-names: Takeshi
+    affiliation: Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis
+  - family-names: Bagnall
+    given-names: Martha
+    affiliation: Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis
   - family-names: Kerschensteiner
     given-names: Daniel
     email: kerschensteinerd@wustl.edu
-    affiliation: Washington University in St. Louis
+    affiliation: Department of Ophthalmology and Visual Sciences and Department of Neuroscience, Washington University in St. Louis
 repository-code: https://github.com/kerschensteinerd/Spec2Track
-url: https://github.com/kerschensteinerd/Spec2Track
+url: https://kerschensteinerd.github.io/Spec2Track/
 license: MIT
 keywords:
   - behavioral tracking
