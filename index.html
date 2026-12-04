@@ -536,14 +536,14 @@
                 <td>0.12–0.32 px median (1.76–5.07 px max) centroid shift (M4 fp32 vs. B300 bf16) + per-video click sensitivity</td>
               </tr>
               <tr>
-                <td><strong>Key Empirical Advantage</strong></td>
+                <td><strong>Empirical Advantage</strong></td>
                 <td class="col-highlight">100% arena coverage, 0 out-of-arena/phantom mammal detections, $0/video offline CPU batch execution</td>
                 <td>Best learned-model fine nose precision (0.63 cm RMSE on Predation) and arbitrary user-defined keypoints</td>
                 <td>Best zero-shot predator nose precision (0.37 cm pooled RMSE; 0.51 cm Dunnart torso RMSE) in clean bright arenas</td>
                 <td>Zero-shot multi-target prey segmentation (2.00 cm Predation cricket RMSE, 98.6% coverage, Dist r = 0.98)</td>
               </tr>
               <tr>
-                <td><strong>Honest Empirical Limitation</strong></td>
+                <td><strong>Empirical Limitation</strong></td>
                 <td class="col-highlight">Coarser morphological Predation nose (1.43 cm vs. 0.37–0.63 cm); requires domain-accurate natural-language <code>spec.md</code> at compile time</td>
                 <td>Out-of-arena reflections (6.38% Looming L &ge; 0.6), empty-arena phantoms (41.6% H-Box <code>not_present</code>), 9.59 cm cricket RMSE, high retraining burden</td>
                 <td>0% raw red-LED Looming, 21.2% Open Field, 12.5% H-Box coverage (L &ge; 0.1); top-view-mouse locked; misses 11/15 Looming shelter frames even in grayscale</td>
