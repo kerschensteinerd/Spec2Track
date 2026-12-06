@@ -480,7 +480,7 @@
                 </th>
                 <th style="width: 21%;">
                   <span class="prog-tag muted">Supervised CNNs</span><br />
-                  Custom DLC / SLEAP
+                  Lab DLC / SLEAP
                 </th>
                 <th style="width: 21%;">
                   <span class="prog-tag teal">Zero-shot pose</span><br />
@@ -496,7 +496,7 @@
               <tr>
                 <td><strong>Labels &amp; user input</strong></td>
                 <td class="col-highlight">0 labels; one-time <code>spec.md</code> + review; 0 runtime clicks</td>
-                <td>2,960–3,320+ frames, ~46–48 h GPU (7 logged assays; 13 models); 0 runtime clicks</td>
+                <td>2,960–3,320+ frames, ~15–18 h labeling, ~46–48 h GPU (7 logged assays; 14 models); 0 runtime clicks</td>
                 <td>0 labels (pretrained); 0 runtime clicks</td>
                 <td>0 labels (pretrained); 1–2+ frame-0 clicks/video</td>
               </tr>
@@ -671,7 +671,7 @@
             </div>
           </div>
           <div class="cost-grid" id="cost-grid"></div>
-          <p class="cost-footnote"><strong>Supervised Pose Networks (Custom DLC / SLEAP, benchmarked here):</strong> Once trained on 120–1,080 manual labels per rig/species/lighting variant, GPU inference is fast, but setup cost repeats whenever arena crops, camera angles, or lighting change and emits high-confidence out-of-arena detections &amp; 41.6% pre-intro H-Box phantoms.</p>
+          <p class="cost-footnote"><strong>Supervised Pose Networks (Lab DLC / SLEAP, benchmarked here) &amp; Post-Hoc Control (S2 Table):</strong> After one-time Phase 1 compilation (typically a few dollars of MLLM API tokens per assay), Spec2Track runs offline at $0/video. Local GPU pose networks also avoid per-minute API fees once trained on 120–1,080 labels per rig/species/lighting variant, but required 14 models across 9 assays (~15–18 h labeling, ~46–48 h GPU). Even supplying DLC (<i>L</i> &ge; 0.6) with Spec2Track's calibrated arena mask (&gt;1.5 cm), 5-frame median filtering, and &le;5-frame gap interpolation eliminates out-of-arena snaps and cuts teleports to 30 while leaving 18.2% pooled spatial missingness, 42.4% pre-intro H-Box phantoms, 9.35 cm cricket RMSE, and 16.9% RE Pupil coverage (<code>eval_dlc_postproc.py</code>).</p>
         </div>
 
         <div class="subhead-row">
