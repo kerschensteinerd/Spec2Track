@@ -275,13 +275,26 @@ code, pre {
   font-size: 16px;
   font-weight: 500;
   color: var(--ink);
-  margin-bottom: 4px;
+  margin-bottom: 6px;
+}
+
+.hero-authors sup,
+.hero-affiliation sup {
+  font-size: 0.72em;
+  line-height: 0;
 }
 
 .hero-affiliation {
-  font-size: 14px;
+  font-size: 13.5px;
+  line-height: 1.55;
   color: var(--ink-3);
   margin-bottom: 24px;
+}
+
+.hero-affiliation a {
+  color: var(--ink-2);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .button-wrapper {
