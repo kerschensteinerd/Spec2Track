@@ -305,3 +305,13 @@ Aggregates blinded Tier 2 landmark CSVs (`5` assays, `338` frames) and Tier 3 bl
 ```bash
 python Spec2Track/benchmark/eval_multirater_consensus.py --workspace-dir .
 ```
+
+---
+
+## 15. Post-Hoc Filtered DeepLabCut Baseline Control (`eval_dlc_postproc.py`)
+
+Evaluates standard post-processing applied to existing DeepLabCut outputs (`L >= 0.6` and unfiltered `L >= 0.0`): Spec2Track's calibrated arena bounds (`> 1.5 cm` rejected as `NaN`), a 5-frame centered rolling median filter (analogous to `deeplabcut.filterpredictions`), strictly interior `<= 5`-frame linear gap interpolation, and post-interpolation arena re-verification, plus matching 5-frame median and `<= 5`-frame interpolation on Pupil ellipse trajectories (`x, y, diameter`). Reports full-session spatial plausibility (`2,616,022` target-frames + `3,129` pre-intro H-Box frames), Mouse Pupil LE/RE coverage (`497,004` frames), and blinded Tier 2 three-rater consensus localization (`338` frames), exporting `dlc_postproc_summary.json`, `dlc_postproc_plausibility_summary.csv`, `dlc_postproc_tier2_summary.csv`, and `dlc_postproc_pupil_summary.csv` (manuscript S2 Table):
+
+```bash
+python Spec2Track/benchmark/eval_dlc_postproc.py --workspace-dir .
+```
