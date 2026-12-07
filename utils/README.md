@@ -38,7 +38,7 @@ python utils/review_tracked_video.py path/to/_tracking_cache/session_stages.json
 ---
 
 ## 3. [`edit_tracked_video.py`](edit_tracked_video.py) — Universal Behavior-Adaptive Trajectory & Video Editor
-Interactive manual editor that adapts automatically to any Spec2Track assay schema (`h_box`, `open_field`, `pupil`, `pole_descent`, `looming`, `predation`, `zfish_rheotaxis`, or generic `*_x_cm` / `*_px` / `*_mm` tables).
+Interactive manual editor that adapts automatically to 8 behavioral assay schemas across 7 specialized adapters (`h_box`, `open_field`, `pupil`, `pole_descent`, `looming`, `predation` [mouse/dunnart], and `zfish_rheotaxis`) plus a generic `*_x_cm` / `*_px` / `*_mm` table fallback.
 - **Features:**
   - Auto-pairs `<stem>_tracked.mp4`, `<stem>_tracked.csv`, and raw source footage, detecting assay keypoints, units, state columns, and stride mapping (`video_frame ↔ csv_row`).
   - Interactive editing on the zoomed/full canvas: single-point clicking (head, eyes, nose, cricket, centroid), freehand drag or multi-click polyline tracing with automatic equal-arclength resampling (`tail_0..tail_8`), 5+-point least-squares ellipse fitting (`pupil`), heading updates, and state toggling (`visible` / `occluded` / `not_present` / `blink`), with linear interpolation across frame ranges and full `Undo` / `Redo`.

@@ -1,12 +1,12 @@
 # Spec2Track
 
-**From structured assay specifications to frozen, standalone behavioral trackers.**
+**Compiling multimodal assay specifications into deterministic, CPU-only behavior-tracking software.**
 
 [Project Page](https://kerschensteinerd.github.io/Spec2Track/) · [Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md) · [License (MIT)](LICENSE) · [Citation](CITATION.cff)
 
 ---
 
-**Spec2Track** is a two-phase method and script collection for behavior tracking that pairs **multimodal LLM-assisted synthesis** during development with **deterministic, offline Python execution** during deployment. Instead of annotating hundreds of training frames or running heavy neural networks on every recording, a scientist specifies the behavioral task, arena geometry, optics, landmarks, distractors, and readouts—and freezes a readable, local-CPU OpenCV/NumPy/SciPy script that runs reproducibly across cohorts.
+**Spec2Track** is an open-source, specification-driven compilation framework that decouples compile-time multimodal AI reasoning from deterministic physical measurement. Biologists formalize arena geometry, optics, anatomy, and experimental invariants in a structured two-layer specification (`spec.md` paired with a general [Development Protocol](prompts/spec2track_development_protocol.md)) alongside 2–3 raw videos and zero pose labels. Invoked once during development and refined through closed-loop visual review, a multimodal large language model (MLLM) compiles those physical constraints into standalone, frozen classical vision software carrying no neural weights, stochastic calls, or network dependencies.
 
 ![Spec2Track Two-Phase Architecture](docs/images/architecture_overview.png)
 
@@ -17,13 +17,13 @@
 Quantitative behavioral analysis mirrors a broader shift across scientific AI—from narrow, task-specific CNN **specialists** toward context-aware multimodal **generalists**—yet existing tracking tools still force labs into a trade-off:
 
 - **Supervised pose-estimation pipelines (visual specialists)** (e.g., DeepLabCut, SLEAP) achieve high accuracy once trained, but require manual landmark annotation, GPU training/inference, and careful retraining whenever camera angles, arenas, or illumination conditions shift. More fundamentally, narrow CNN keypoint detectors operate on local pixel appearance and **cannot absorb natural-language experimental knowledge**—they have no contextual understanding of the behavioral task design, arena geometry, optics, or physical constraints (e.g., 3D wall height, mirror reflections, transparent corneas, or stimulus sync flashes).
-- **Runtime foundation-model or AI-agent pipelines (runtime generalists)** (e.g., SuperAnimal, SAM2-based trackers, online VLM video agents) reduce per-assay labeling and bring broader visual-semantic flexibility, but running a large model frame-by-frame introduces heavy GPU requirements, latency across high-framerate or multi-hour recordings, domain-shift or occlusion dropouts, and practical cross-investigator reproducibility hazards—per-video click/box prompt sensitivity in interactive ViT segmenters, cross-GPU/precision/SDPA kernel drift, CUDA stack bit-rot, and sampling/version non-determinism in online VLM agents.
+- **Runtime foundation-model, agent, or video-generation pipelines (runtime generalists)** (e.g., SuperAnimal, SAM 2.1, AmadeusGPT, BehaveAgent, and generative video in-context learners) reduce per-assay labeling and bring broader visual flexibility on short clips, but running large models at inference time introduces heavy GPU or prohibitive per-minute API costs across multi-hour cohorts, missing 3D calibration and stimulus synchronization, domain-shift or occlusion dropouts, and reproducibility hazards—per-video click/prompt sensitivity, cross-hardware floating-point drift, model deprecation, and sampling non-determinism.
 - **Hand-coded classical CV scripts** are fast, transparent, and cheap to run on any CPU, but are time-consuming for humans to write and debug from scratch—especially when handling wide-angle lens distortion, wall reflections, and occlusions.
 
-**Spec2Track resolves this trade-off with a generalist-at-synthesis, frozen-specialist-at-runtime architecture:**
+**Spec2Track resolves this trilemma through specification-driven compilation:**
 
-1. **Development (one-time per assay — generalist compilation):** Across scientific domains, multimodal generalists are increasingly overtaking narrow domain specialists precisely because researchers can communicate rich experimental context in natural language. In Spec2Track, the scientist supplies the full task design, metric arena layout, optics, distractors, and physical constraints in a structured [Assay Prompt (`spec.md`)](prompts/spec2track_assay_prompt.md) paired with the fixed [Development Protocol](prompts/spec2track_development_protocol.md). Inspecting representative frames alongside that specification, the MLLM compiles those priors into a bespoke Python/OpenCV tracker with built-in self-calibration and QC overlays, refining edge cases through brief timestamped visual feedback.
-2. **Runtime (unlimited recordings — frozen deterministic specialist):** Once validated, the resulting script is **frozen**. It runs entirely locally on a standard CPU using six pinned scientific Python packages—with **zero LLM or external API calls**, **$0 marginal cost**, and full code auditability.
+1. **Compile time (one-time per assay — multimodal synthesis & closed-loop visual review):** The scientist formalizes arena dimensions, optics, anatomy, stimuli, distractors, and `NaN`/occlusion rules in a structured [Assay Prompt (`spec.md`)](prompts/spec2track_assay_prompt.md) paired with the fixed [Development Protocol](prompts/spec2track_development_protocol.md) and 2–3 raw videos (zero pose labels). Inspecting representative frames and generating self-calibration and QC overlays, the MLLM compiles those constraints into a standalone Python/OpenCV tracker refined via brief closed-loop visual review.
+2. **Runtime (unlimited recordings — frozen deterministic specialist):** Once validated, the resulting script is **frozen**. It executes offline on a single standard CPU core using six pinned scientific Python packages—carrying **no neural weights, stochastic calls, or network dependencies**, **$0 marginal cost**, `SHA-256` bit-identical repeatability, and full code auditability.
 
 Grounded in practical experience with video-based behavioral tracking—especially single-animal assays, and extending modularly to two-animal interactions such as predation—Spec2Track structures its prompts around the recurring physical subproblems of behavioral vision (synchronization, optical calibration, epoch-aware backgrounds, distractor suppression, anatomical polarity, temporal continuity, and explicit state logic) **without prescribing specific algorithms or step-by-step code recipes**. Biologists do not need computer-vision expertise to author a specification or run a frozen script, yet this separation ensures that compiled scripts remain modular, inspectable, and principled (see [**Architecture & Design**](docs/architecture.md) and [**Prompt Architecture**](prompts/README.md)).
 
@@ -299,9 +299,13 @@ Spec2Track/
 │   ├── eval_physical_plausibility.py     # Cross-assay out-of-arena & teleportation audit
 │   ├── eval_throughput_determinism.py    # All-10-assay AST purity, CPU throughput & SHA-256 determinism suite
 │   ├── eval_multirater_consensus.py      # 3-rater Tier 2/3 consensus, Fleiss' kappa, Gwet's AC1 & R2-R3 sensitivity
+│   ├── analyze_script_convergence.py     # Static AST 7-stage convergence, prompt attribution & 5-MLLM diversity suite
+│   ├── build_capability_matrix.py        # 10-assay capability & pipeline completeness matrix builder
 │   ├── run_superanimal_benchmark.py      # Zero-shot DLC SuperAnimal-TopViewMouse runner
 │   ├── run_sam2_benchmark.py             # Official Meta SAM 2.1 prompt & propagation runner
-│   └── eval_foundation_models.py         # Unified 4-way benchmark (Spec2Track, DLC, SuperAnimal, SAM 2.1)
+│   ├── eval_foundation_models.py         # Unified 3-rater 4-way benchmark (Spec2Track, DLC, SuperAnimal, SAM 2.1)
+│   ├── eval_superanimal_topview_extended.py # Extended top-view SuperAnimal generalization audit (5 assays / 6 rigs)
+│   └── eval_dlc_postproc.py              # Post-hoc filtered DeepLabCut baseline control (arena bounds, median & gap fill; S2 Table)
 └── envs/
     ├── README.md
     ├── environment-core.yml              # Full Conda spec for tracking & benchmarking
@@ -310,10 +314,23 @@ Spec2Track/
 
 ---
 
-## Roadmap & Manuscript Companion
+## Manuscript Companion & Citation
 
-This repository accompanies an upcoming methods manuscript evaluating **Spec2Track** across multi-animal validation benchmarks, prompt-ablation trials (short vs. structured specifications and feedback turns), and independent-operator CPU reproducibility:
+This repository accompanies the manuscript **"Spec2Track: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software"** (submitted to *PLOS Biology*, *Methods and Resources*; interactive overview on the [Project Page](https://kerschensteinerd.github.io/Spec2Track/)), which evaluates **Spec2Track** across **10 assays, 3 vertebrate species, 61 recordings, and 3.19 million frames**:
 
-- **Quantitative Evaluation Toolkit ([`benchmark/README.md`](benchmark/README.md)):** Full-session Tier 1 concordance against DeepLabCut/SLEAP outputs, Tier 2 stratified raw-frame export for dual-rater human ground truth, Tier 3 identically styled blinded A/B adjudication of tracker disagreements, and a four-way Looming + Predation benchmark against zero-shot `SuperAnimal-TopViewMouse` and Meta `SAM 2.1` ([`eval_foundation_models.py`](benchmark/eval_foundation_models.py)).
+- **Quantitative Validation Suite ([`benchmark/README.md`](benchmark/README.md)):** Benchmarks frozen trackers against **14 custom DeepLabCut/SLEAP models**, zero-shot **SuperAnimal-TopViewMouse**, **Meta SAM 2.1**, and **blinded three-rater human consensus** (338 stratified frames, 143 A/B pairs with **91.9%** disagreement win rate), full-session **2.62M target-frame physical plausibility & post-hoc filtered DLC controls** (`0` out-of-arena snaps or mammal teleports vs. persistent dropout/phantoms in filtered DLC; [`eval_dlc_postproc.py`](benchmark/eval_dlc_postproc.py)), prospective prompt ablations, **five-MLLM 7-stage convergence** (pairwise Jaccard `0.86–0.95`, pooled Gwet's `AC1 = 0.90`; [`analyze_script_convergence.py`](benchmark/analyze_script_convergence.py)), and **4.5–1,202 fps** (median **76.8 fps**) single-core CPU throughput with **10/10** `SHA-256` repeatability and **$0** marginal cost.
 
-*Citation details will be added here upon preprint/publication release.*
+### BibTeX
+
+```bibtex
+@software{chen2026spec2track,
+  author       = {Chen, Ji-Kang and Song, Xiayingfang and Lin, Chin-I and Krizan, Jenna and Bertram, Alaina and Yoshimatsu, Takeshi and Bagnall, Martha and Kerschensteiner, Daniel},
+  title        = {{Spec2Track}: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software},
+  year         = {2026},
+  institution  = {Washington University in St. Louis},
+  url          = {https://github.com/kerschensteinerd/Spec2Track},
+  license      = {MIT}
+}
+```
+
+*Preprint and journal DOIs will be added here upon release.*

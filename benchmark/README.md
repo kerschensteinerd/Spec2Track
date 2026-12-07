@@ -1,6 +1,6 @@
 # Quantitative Benchmarking (`benchmark/`)
 
-Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** outputs against existing **DeepLabCut** (single- or multi-animal), **SLEAP** (`.analysis.csv`), and **blinded dual-rater human ground truth**—without treating DLC/SLEAP as ground truth.
+Reusable **three-tier evaluation toolkit** for comparing frozen **Spec2Track** outputs against existing **DeepLabCut** (single- or multi-animal), **SLEAP** (`.analysis.csv`), and **blinded multi-rater (3-rater) human ground truth**—without treating DLC/SLEAP as ground truth.
 
 ---
 
@@ -67,7 +67,7 @@ python benchmark/adjudicate_blinded.py \
     --out-dir results/session_eval
 ```
 
-### Tier 2 (Dual-Rater Human Ground Truth)
+### Tier 2 (Multi-Rater Human Ground Truth)
 ```bash
 # 1. Two raters annotate raw randomized frames independently
 python benchmark/adjudicate_blinded.py results/session_eval/tier2_blinded_manifest.csv \
@@ -169,7 +169,7 @@ python Spec2Track/benchmark/adjudicate_blinded.py \
     open_field/benchmark_results/tier2_blinded/tier2_blinded_manifest.csv \
     --mode tier2 --landmarks mouse_torso --rater rater1
 
-# Unblind Tier 2 accuracy in px & cm (pass --rater2 ... for dual-rater inter-rater noise floor)
+# Unblind Tier 2 accuracy in px & cm (pass --rater2 ... for two-rater inter-rater noise floor; use eval_multirater_consensus.py for 3 raters)
 python Spec2Track/benchmark/adjudicate_blinded.py \
     --score-tier2 open_field/benchmark_results/tier2_blinded/tier2_human_rater1.csv \
     --key open_field/benchmark_results/tier2_blinded/tier2_key_DO_NOT_OPEN.csv \
@@ -192,7 +192,7 @@ python Spec2Track/benchmark/adjudicate_blinded.py \
     pupil/benchmark_results/tier2_blinded/tier2_blinded_manifest.csv \
     --mode tier2 --landmarks rim_1 rim_2 rim_3 rim_4 rim_5 rim_6 --rater rater1
 
-# 3. Unblind Tier 2 pupil ellipse accuracy (pass --rater2 ... for dual-rater noise floor)
+# 3. Unblind Tier 2 pupil ellipse accuracy (pass --rater2 ... for two-rater noise floor; use eval_multirater_consensus.py for 3 raters)
 python Spec2Track/benchmark/adjudicate_blinded.py \
     --score-tier2 pupil/benchmark_results/tier2_blinded/tier2_human_rater1.csv \
     --key pupil/benchmark_results/tier2_blinded/tier2_key_DO_NOT_OPEN.csv \
@@ -314,4 +314,14 @@ Evaluates standard post-processing applied to existing DeepLabCut outputs (`L >=
 
 ```bash
 python Spec2Track/benchmark/eval_dlc_postproc.py --workspace-dir .
+```
+
+---
+
+## 16. AST 7-Stage Convergence & Prompt Attribution (`analyze_script_convergence.py`)
+
+CPU-only static Python AST and metric-linkage audit spanning all canonical trackers and cross-MLLM sandboxes (39 scripts across 5 MLLMs), confirming zero AI/network/RNG imports while quantifying operation prevalence across Pipeline Stages S1–S7, prompt-structure causal attribution (`spec.md` vs. minimal prompts), and cross-MLLM functional convergence (pairwise Jaccard `0.86–0.95`, Gwet's `AC1 = 0.90`). Outputs CSVs and `script_convergence_summary.json` into `benchmark_results/script_convergence/`:
+
+```bash
+python Spec2Track/benchmark/analyze_script_convergence.py
 ```
