@@ -2,7 +2,7 @@
 
 **Compiling multimodal assay specifications into deterministic, CPU-only behavior-tracking software.**
 
-[Project Page](https://kerschensteinerd.github.io/Spec2Track/) · [Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md) · [License (MIT)](LICENSE) · [Citation](CITATION.cff)
+[Preprint (bioRxiv)](https://doi.org/10.64898/2026.12.06.771725) · [Project Page](https://kerschensteinerd.github.io/Spec2Track/) · [Architecture](#how-spec2track-works) · [Assay Gallery](#implemented-assays) · [Prompt Architecture](prompts/README.md) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflow Guide](docs/workflow_guide.md) · [License (MIT)](LICENSE) · [Citation](CITATION.cff)
 
 ---
 
@@ -316,21 +316,22 @@ Spec2Track/
 
 ## Manuscript Companion & Citation
 
-This repository accompanies the manuscript **"Spec2Track: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software"** (submitted to *PLOS Biology*, *Methods and Resources*; interactive overview on the [Project Page](https://kerschensteinerd.github.io/Spec2Track/)), which evaluates **Spec2Track** across **10 assays, 3 vertebrate species, 61 recordings, and 3.19 million frames**:
+This repository accompanies the preprint **"Spec2Track: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software"** ([*bioRxiv* 2026.12.06.771725](https://doi.org/10.64898/2026.12.06.771725); submitted to *PLOS Biology*, *Methods and Resources*; interactive overview on the [Project Page](https://kerschensteinerd.github.io/Spec2Track/)), which evaluates **Spec2Track** across **10 assays, 3 vertebrate species, 61 recordings, and 3.19 million frames**:
 
 - **Quantitative Validation Suite ([`benchmark/README.md`](benchmark/README.md)):** Benchmarks frozen trackers against **14 custom DeepLabCut/SLEAP models**, zero-shot **SuperAnimal-TopViewMouse**, **Meta SAM 2.1**, and **blinded three-rater human consensus** (338 stratified frames, 143 A/B pairs with **91.9%** disagreement win rate), full-session **2.62M target-frame physical plausibility & post-hoc filtered DLC controls** (`0` out-of-arena snaps or mammal teleports vs. persistent dropout/phantoms in filtered DLC; [`eval_dlc_postproc.py`](benchmark/eval_dlc_postproc.py)), prospective prompt ablations, **five-MLLM 7-stage convergence** (pairwise Jaccard `0.86–0.95`, pooled Gwet's `AC1 = 0.90`; [`analyze_script_convergence.py`](benchmark/analyze_script_convergence.py)), and **4.5–1,202 fps** (median **76.8 fps**) single-core CPU throughput with **10/10** `SHA-256` repeatability and **$0** marginal cost.
 
 ### BibTeX
 
 ```bibtex
-@software{chen2026spec2track,
+@article{chen2026spec2track,
   author       = {Chen, Ji-Kang and Song, Xiayingfang and Lin, Chin-I and Krizan, Jenna and Bertram, Alaina and Yoshimatsu, Takeshi and Bagnall, Martha and Kerschensteiner, Daniel},
   title        = {{Spec2Track}: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software},
+  journal      = {bioRxiv},
   year         = {2026},
-  institution  = {Washington University in St. Louis},
-  url          = {https://github.com/kerschensteinerd/Spec2Track},
-  license      = {MIT}
+  elocation-id = {2026.12.06.771725},
+  doi          = {10.64898/2026.12.06.771725},
+  url          = {https://doi.org/10.64898/2026.12.06.771725}
 }
 ```
 
-*Preprint and journal DOIs will be added here upon release.*
+*Peer-reviewed journal DOI will be added here upon publication.*

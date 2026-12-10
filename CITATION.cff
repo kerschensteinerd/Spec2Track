@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 title: "Spec2Track: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software"
-message: "If you use Spec2Track in your research, please cite this repository and associated manuscript."
+message: "If you use Spec2Track in your research, please cite the bioRxiv preprint below."
 type: software
 authors:
   - family-names: Chen
@@ -38,3 +38,37 @@ keywords:
   - zebrafish
   - mouse behavior
   - reproducibility
+preferred-citation:
+  type: article
+  title: "Spec2Track: Compiling Multimodal Specifications into Deterministic Behavior-Tracking Software"
+  authors:
+    - family-names: Chen
+      given-names: Ji-Kang
+      affiliation: "Department of Ophthalmology and Visual Sciences; Neuroscience Graduate Program, Washington University in St. Louis"
+    - family-names: Song
+      given-names: Xiayingfang
+      affiliation: "Department of Ophthalmology and Visual Sciences; Department of Biomedical Engineering, Washington University in St. Louis"
+    - family-names: Lin
+      given-names: Chin-I
+      affiliation: "Department of Ophthalmology and Visual Sciences; Neuroscience Graduate Program, Washington University in St. Louis"
+    - family-names: Krizan
+      given-names: Jenna
+      affiliation: "Department of Ophthalmology and Visual Sciences; Neuroscience Graduate Program, Washington University in St. Louis"
+    - family-names: Bertram
+      given-names: Alaina
+      affiliation: "Department of Neuroscience, Washington University in St. Louis"
+    - family-names: Yoshimatsu
+      given-names: Takeshi
+      affiliation: "Department of Ophthalmology and Visual Sciences, Washington University in St. Louis"
+    - family-names: Bagnall
+      given-names: Martha
+      affiliation: "Department of Neuroscience, Washington University in St. Louis"
+    - family-names: Kerschensteiner
+      given-names: Daniel
+      email: kerschensteinerd@wustl.edu
+      affiliation: "Department of Ophthalmology and Visual Sciences; Department of Biomedical Engineering; Department of Neuroscience; Bright Center for Human Vision, Washington University in St. Louis"
+  journal: "bioRxiv"
+  year: 2026
+  month: 12
+  doi: "10.64898/2026.12.06.771725"
+  url: "https://doi.org/10.64898/2026.12.06.771725"
