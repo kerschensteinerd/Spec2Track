@@ -105,6 +105,22 @@ class ArenaCalibration:
     table_bot_roi: Tuple[int, int, int, int]   # (y0, y1, x0, x1)
     fz_gain_roi: Tuple[int, int, int, int]     # (y0, y1, x0, x1)
     interf_slices: Dict[str, List[Tuple[int, int, int, int]]]
+    pose_rot_deg: float = 0.0
+    align_rmse_px: float = 0.0
+
+
+@dataclass
+class LightModel:
+    """Per-session adaptive visible-light classification thresholds."""
+
+    fz_thr: float
+    warm_thr: float
+    out_max: float
+    sat_fz_thr: float = 242.0
+    sat_warm_thr: float = 2.0
+    has_light: bool = False
+    dark_fz_med: float = 110.0
+    light_fz_med: float = 215.0
 
 
 # =============================================================================
@@ -243,8 +259,32 @@ def project_3d_points(
     return proj.reshape(-1, 2)
 
 
-def calibrate_camera(shift_x: float = 0.0, shift_y: float = 0.0) -> ArenaCalibration:
-    """Fit 3D camera model, optionally apply pixel shift (shift_x, shift_y), build LUT & masks."""
+def _proj_box(
+    K: np.ndarray,
+    dist: np.ndarray,
+    rvec: np.ndarray,
+    tvec: np.ndarray,
+    pts3d: Sequence[Tuple[float, float, float]],
+    pad: int = 0,
+) -> Tuple[int, int, int, int]:
+    """Project 3D world polygon points to a clamped image bounding box (y0, y1, x0, x1)."""
+    uv = project_3d_points(K, dist, rvec, tvec, np.asarray(pts3d, dtype=np.float64))
+    x0 = max(0, min(FRAME_W - 2, int(math.floor(float(uv[:, 0].min()))) - pad))
+    x1 = max(x0 + 1, min(FRAME_W, int(math.ceil(float(uv[:, 0].max()))) + pad))
+    y0 = max(0, min(FRAME_H - 2, int(math.floor(float(uv[:, 1].min()))) - pad))
+    y1 = max(y0 + 1, min(FRAME_H, int(math.ceil(float(uv[:, 1].max()))) + pad))
+    return (y0, y1, x0, x1)
+
+
+def calibrate_camera(
+    shift_x: float = 0.0,
+    shift_y: float = 0.0,
+    rvec_override: Optional[np.ndarray] = None,
+    tvec_override: Optional[np.ndarray] = None,
+    pose_rot_deg: float = 0.0,
+    align_rmse_px: float = 0.0,
+) -> ArenaCalibration:
+    """Fit 3D camera model, optionally apply pixel shift and 3D pose refinement, build LUT & masks."""
     correspondences = [
         # Refuge floor (Z=0)
         ((0.0, 20.0, 0.0), (141.5, 58.0)),
@@ -310,6 +350,10 @@ def calibrate_camera(shift_x: float = 0.0, shift_y: float = 0.0) -> ArenaCalibra
     # Apply camera/crop translation shift cleanly to principal point
     K[0, 2] += float(shift_x)
     K[1, 2] += float(shift_y)
+    if rvec_override is not None:
+        rvec = np.asarray(rvec_override, dtype=np.float64).ravel()
+    if tvec_override is not None:
+        tvec = np.asarray(tvec_override, dtype=np.float64).ravel()
 
     R, _ = cv2.Rodrigues(rvec)
     cam_pos = (-R.T @ tvec.reshape(3, 1)).ravel()
@@ -335,20 +379,54 @@ def calibrate_camera(shift_x: float = 0.0, shift_y: float = 0.0) -> ArenaCalibra
         min(FRAME_W, int(xs.max()) + 5),
     )
 
-    dx_i = int(round(shift_x))
-    dy_i = int(round(shift_y))
-    fz_light_roi = _shift_box(50, 220, 760, 910, dx_i, dy_i)
-    table_top_roi = _shift_box(20, 75, 340, 480, dx_i, dy_i)
-    table_bot_roi = _shift_box(205, 275, 340, 480, dx_i, dy_i)
-    fz_gain_roi = _shift_box(55, 200, 825, 900, dx_i, dy_i)
-    interf_slices = {
-        "left": [_shift_box(25, 275, 25, 125, dx_i, dy_i)],
-        "table": [
-            _shift_box(20, 75, 340, 490, dx_i, dy_i),
-            _shift_box(205, 280, 340, 490, dx_i, dy_i),
-        ],
-        "right": [_shift_box(25, 275, 920, 990, dx_i, dy_i)],
-    }
+    if rvec_override is None and tvec_override is None:
+        dx_i = int(round(shift_x))
+        dy_i = int(round(shift_y))
+        fz_light_roi = _shift_box(50, 220, 760, 910, dx_i, dy_i)
+        table_top_roi = _shift_box(20, 75, 340, 480, dx_i, dy_i)
+        table_bot_roi = _shift_box(205, 275, 340, 480, dx_i, dy_i)
+        fz_gain_roi = _shift_box(55, 200, 825, 900, dx_i, dy_i)
+        interf_slices = {
+            "left": [_shift_box(25, 275, 25, 125, dx_i, dy_i)],
+            "table": [
+                _shift_box(20, 75, 340, 490, dx_i, dy_i),
+                _shift_box(205, 280, 340, 490, dx_i, dy_i),
+            ],
+            "right": [_shift_box(25, 275, 920, 990, dx_i, dy_i)],
+        }
+    else:
+        fz_light_roi = _proj_box(
+            K, dist, rvec, tvec,
+            [(58.0, 3.5, 25.0), (70.0, 3.5, 25.0), (70.0, 16.5, 25.0), (58.0, 16.5, 25.0)],
+        )
+        fz_gain_roi = _proj_box(
+            K, dist, rvec, tvec,
+            [(70.0, 4.0, 12.0), (70.0, 16.0, 12.0), (70.0, 16.0, 32.0), (70.0, 4.0, 32.0)],
+        )
+        table_top_roi = _proj_box(
+            K, dist, rvec, tvec,
+            [(24.0, 17.5, 0.0), (39.0, 17.5, 0.0), (39.0, 23.0, 0.0), (24.0, 23.0, 0.0)],
+        )
+        table_bot_roi = _proj_box(
+            K, dist, rvec, tvec,
+            [(24.0, -2.0, 0.0), (39.0, -2.0, 0.0), (39.0, 3.0, 0.0), (24.0, 3.0, 0.0)],
+        )
+        left_box = _proj_box(
+            K, dist, rvec, tvec,
+            [(0.0, 2.0, 5.0), (0.0, 18.0, 5.0), (0.0, 18.0, 33.0), (0.0, 2.0, 33.0)],
+        )
+        fz_r_rim_x = int(round(float(project_3d_points(K, dist, rvec, tvec, np.array([[70.0, 10.0, 35.0]]))[0, 0])))
+        if fz_r_rim_x + 20 < FRAME_W:
+            rx0 = max(0, fz_r_rim_x + 6)
+            rx1 = min(FRAME_W, fz_r_rim_x + 71)
+            right_boxes = [(left_box[0], left_box[1], rx0, rx1)]
+        else:
+            right_boxes = []
+        interf_slices = {
+            "left": [left_box],
+            "table": [table_top_roi, table_bot_roi],
+            "right": right_boxes,
+        }
 
     return ArenaCalibration(
         K=K,
@@ -369,6 +447,8 @@ def calibrate_camera(shift_x: float = 0.0, shift_y: float = 0.0) -> ArenaCalibra
         table_bot_roi=table_bot_roi,
         fz_gain_roi=fz_gain_roi,
         interf_slices=interf_slices,
+        pose_rot_deg=float(pose_rot_deg),
+        align_rmse_px=float(align_rmse_px),
     )
 
 
@@ -459,8 +539,9 @@ def _build_visible_floor_mask(
     near_occ = np.zeros((FRAME_H, FRAME_W), dtype=np.uint8)
     wx = lut_xy[:, :, 0]
     wy = lut_xy[:, :, 1]
+    u_door_r = float(project_3d_points(K, dist, rvec, tvec, np.array([[24.5, 10.0, 0.0]], dtype=np.float64))[0, 0])
     near_ref_r = valid_mask & (
-        (us >= u_ref_right_at_v[:, None] - 28.0) & (us <= 345.0 + shift_x) & (wx >= 10.5) & (wx <= 24.5)
+        (us >= u_ref_right_at_v[:, None] - 28.0) & (us <= u_door_r) & (wx >= 10.5) & (wx <= 24.5)
     )
     near_fz_t = fz_vis & (wy >= 10.0) & (
         (us <= u_fz_left_at_v[:, None] + 18.0) | (vs <= v_fz_mid_top[None, :] + 12.0)
@@ -473,6 +554,55 @@ def _build_visible_floor_mask(
     near_occ[near_fz_b] |= EDGE_FZ_BOT
 
     return valid_mask, zone_map, near_occ
+
+
+POSE_LANDMARKS = [
+    ("ref_flr_T",  (0.0, 20.0, 0.0),   (112,  36, 68,  52), "xy"),
+    ("ref_flr_B",  (0.0,  0.0, 0.0),   (112, 212, 68,  52), "xy"),
+    ("ref_flr_M",  (0.0, 10.0, 0.0),   (115,  95, 64, 100), "x"),
+    ("ref_rim_RT", (20.0, 20.0, 35.0), (242,   2, 54,  68), "xy"),
+    ("ref_rim_RB", (20.0,  0.0, 35.0), (242, 214, 54,  68), "xy"),
+    ("cor_bot_L",  (30.0,  7.5, 0.0),  (355, 152, 120, 36), "y"),
+    ("cor_bot_R",  (47.0,  7.5, 0.0),  (510, 148, 120, 36), "y"),
+    ("fed_flr_M",  (70.0, 10.0, 0.0),  (772,  82, 62, 126), "xy"),
+    ("fz_rim_RT",  (70.0, 17.5, 35.0), (870,  24, 74,  66), "xy"),
+    ("fz_rim_RM",  (70.0, 10.0, 35.0), (882,  92, 62,  84), "x"),
+    ("fz_rim_RB",  (70.0,  2.5, 35.0), (870, 180, 74,  64), "xy"),
+]
+
+
+def _match_patch_near(
+    cur_f32: np.ndarray,
+    tmpl_f32: np.ndarray,
+    x0: int,
+    y0: int,
+    dx0: float,
+    dy0: float,
+    rx: int = 32,
+    ry: int = 32,
+) -> Optional[Tuple[float, float, float, bool]]:
+    """Local normalized cross-correlation template match with subpixel quadratic refinement."""
+    th_p, tw_p = tmpl_f32.shape
+    xa = max(0, int(round(x0 + dx0 - rx)))
+    xb = min(FRAME_W, int(round(x0 + dx0 + tw_p + rx)))
+    ya = max(0, int(round(y0 + dy0 - ry)))
+    yb = min(FRAME_H, int(round(y0 + dy0 + th_p + ry)))
+    if (xb - xa) < tw_p or (yb - ya) < th_p:
+        return None
+    res = cv2.matchTemplate(cur_f32[ya:yb, xa:xb], tmpl_f32, cv2.TM_CCOEFF_NORMED)
+    _, mv, _, ml = cv2.minMaxLoc(res)
+    px, py = int(ml[0]), int(ml[1])
+    at_edge = (px == 0) or (px == res.shape[1] - 1) or (py == 0) or (py == res.shape[0] - 1)
+    sx, sy = float(px), float(py)
+    if 0 < px < res.shape[1] - 1:
+        denom = float(res[py, px - 1] - 2.0 * res[py, px] + res[py, px + 1])
+        if abs(denom) > 1e-6:
+            sx += float(np.clip(0.5 * (res[py, px - 1] - res[py, px + 1]) / denom, -0.5, 0.5))
+    if 0 < py < res.shape[0] - 1:
+        denom = float(res[py - 1, px] - 2.0 * res[py, px] + res[py + 1, px])
+        if abs(denom) > 1e-6:
+            sy += float(np.clip(0.5 * (res[py - 1, px] - res[py + 1, px]) / denom, -0.5, 0.5))
+    return (sx + xa - x0), (sy + ya - y0), float(mv), at_edge
 
 
 def estimate_camera_shift(bg_dark: np.ndarray, ref_bg: np.ndarray) -> Tuple[float, float, float]:
@@ -492,17 +622,133 @@ def estimate_camera_shift(bg_dark: np.ndarray, ref_bg: np.ndarray) -> Tuple[floa
     if resp >= 0.15 and abs(dx) <= 30.0 and abs(dy) <= 30.0:
         return float(dx), float(dy), float(resp)
 
-    margin = 45
+    margin = 75
     if ref_bg.shape == (FRAME_H, FRAME_W) and bg_dark.shape == (FRAME_H, FRAME_W):
         tmpl = ref_bg[margin : FRAME_H - margin, margin : FRAME_W - margin].astype(np.float32)
         res = cv2.matchTemplate(bg_dark.astype(np.float32), tmpl, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         tdx = float(max_loc[0] - margin)
         tdy = float(max_loc[1] - margin)
-        if max_val >= 0.80 and abs(tdx) <= 45.0 and abs(tdy) <= 45.0:
+        if max_val >= 0.72 and abs(tdx) <= 75.0 and abs(tdy) <= 75.0:
             return tdx, tdy, float(max_val)
 
     return float(dx), float(dy), float(resp)
+
+
+def estimate_camera_pose(
+    bg_dark: np.ndarray,
+    ref_bg: np.ndarray,
+    cal_ref: Optional[ArenaCalibration] = None,
+) -> Optional[ArenaCalibration]:
+    """Estimate per-video 3D pose + crop alignment against canonical ref_bg using 11 structural landmarks."""
+    if ref_bg.shape != (FRAME_H, FRAME_W) or bg_dark.shape != (FRAME_H, FRAME_W):
+        return None
+    if cal_ref is None:
+        cal_ref = calibrate_camera()
+
+    ref_f = ref_bg.astype(np.float32)
+    cur_f = bg_dark.astype(np.float32)
+
+    m = 75
+    res0 = cv2.matchTemplate(cur_f, ref_f[m : FRAME_H - m, m : FRAME_W - m], cv2.TM_CCOEFF_NORMED)
+    _, v0, _, ml0 = cv2.minMaxLoc(res0)
+    dx0, dy0 = float(ml0[0] - m), float(ml0[1] - m)
+    if v0 < 0.55:
+        return None
+
+    rL = _match_patch_near(cur_f, ref_f[45:245, 115:190], 115, 45, dx0, dy0, rx=35, ry=38)
+    rR = _match_patch_near(cur_f, ref_f[24:180, 870:944], 870, 24, dx0, dy0, rx=35, ry=42)
+    dxL, dyL = (rL[0], rL[1]) if (rL is not None and rL[2] > 0.70 and not rL[3]) else (dx0, dy0)
+    dxR, dyR = (rR[0], rR[1]) if (rR is not None and rR[2] > 0.70 and not rR[3]) else (dx0, dy0)
+
+    l_ref_uv = {
+        name: project_3d_points(cal_ref.K, cal_ref.dist, cal_ref.rvec, cal_ref.tvec, np.array([p3], dtype=np.float64))[0]
+        for name, p3, _, _ in POSE_LANDMARKS
+    }
+
+    obs = []
+    for name, p3, (x0, y0, w, h), mode in POSE_LANDMARKS:
+        alpha = float(np.clip(((x0 + 0.5 * w) - 152.0) / (907.0 - 152.0), 0.0, 1.0))
+        pdx = (1.0 - alpha) * dxL + alpha * dxR
+        pdy = (1.0 - alpha) * dyL + alpha * dyR
+        r = _match_patch_near(cur_f, ref_f[y0 : y0 + h, x0 : x0 + w], x0, y0, pdx, pdy, rx=32, ry=32)
+        if r is not None and r[2] >= 0.70 and not r[3]:
+            uv_target = l_ref_uv[name] + np.array([r[0], r[1]], dtype=np.float64)
+            obs.append((name, np.array(p3, dtype=np.float64), uv_target, mode, r[2]))
+
+    n_flr_obs = sum(1 for _, p3, _, _, _ in obs if p3[2] == 0.0)
+    if len(obs) >= 5 and n_flr_obs >= 3:
+        K0 = cal_ref.K.copy()
+        dist0 = cal_ref.dist.copy()
+        R0 = cal_ref.R.copy()
+        tvec0 = cal_ref.tvec.copy()
+        pts3 = np.array([o[1] for o in obs], dtype=np.float64)
+
+        def _unpack(params: np.ndarray):
+            du, dv, drx, dry, drz, dtx, dty, dtz = params
+            K_p = K0.copy()
+            K_p[0, 2] += du
+            K_p[1, 2] += dv
+            dR, _ = cv2.Rodrigues(np.array([drx, dry, drz], dtype=np.float64))
+            rv, _ = cv2.Rodrigues(dR @ R0)
+            tv = tvec0 + np.array([dtx, dty, dtz], dtype=np.float64)
+            return K_p, rv.ravel(), tv
+
+        def _resid(params: np.ndarray) -> np.ndarray:
+            _, _, drx, dry, drz, dtx, dty, dtz = params
+            K_p, rv, tv = _unpack(params)
+            pred = project_3d_points(K_p, dist0, rv, tv, pts3)
+            res_list: List[float] = []
+            for i, (_, p3, tgt, mode, wt) in enumerate(obs):
+                wf = (1.5 if p3[2] == 0.0 else 0.8) * wt
+                if mode == "xy":
+                    res_list.append(wf * float(pred[i, 0] - tgt[0]))
+                    res_list.append(wf * float(pred[i, 1] - tgt[1]))
+                elif mode == "x":
+                    res_list.append(wf * float(pred[i, 0] - tgt[0]))
+                elif mode == "y":
+                    res_list.append(wf * float(pred[i, 1] - tgt[1]))
+            res_list.extend([25.0 * drx, 25.0 * dry, 0.5 * drz, 0.50 * dtx, 0.50 * dty, 0.60 * dtz])
+            return np.array(res_list, dtype=np.float64)
+
+        p_init = np.array([dx0, dy0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        lb = np.array([-95.0, -95.0, -0.08, -0.08, -0.15, -6.0, -6.0, -6.0], dtype=np.float64)
+        ub = np.array([95.0, 95.0, 0.08, 0.08, 0.15, 6.0, 6.0, 6.0], dtype=np.float64)
+        sol = least_squares(_resid, p_init, bounds=(lb, ub), loss="soft_l1", f_scale=2.0)
+        du, dv, _, _, drz, _, _, _ = sol.x
+        K_fit, rv_fit, tv_fit = _unpack(sol.x)
+        pred_fit = project_3d_points(K_fit, dist0, rv_fit, tv_fit, pts3)
+        flr_errs: List[float] = []
+        for i, (_, p3, tgt, mode, _) in enumerate(obs):
+            if p3[2] != 0.0:
+                continue
+            if mode == "x":
+                e = abs(float(pred_fit[i, 0] - tgt[0]))
+            elif mode == "y":
+                e = abs(float(pred_fit[i, 1] - tgt[1]))
+            else:
+                e = math.hypot(float(pred_fit[i, 0] - tgt[0]), float(pred_fit[i, 1] - tgt[1]))
+            flr_errs.append(e)
+        flr_rmse = float(np.sqrt(np.mean(np.square(flr_errs)))) if flr_errs else 99.0
+        if flr_rmse <= 8.0:
+            rot_deg = float(np.rad2deg(drz))
+            if math.hypot(du, dv) < 0.75 and abs(rot_deg) < 0.15 and flr_rmse < 0.35:
+                return calibrate_camera(shift_x=0.0, shift_y=0.0, pose_rot_deg=0.0, align_rmse_px=flr_rmse)
+            return calibrate_camera(
+                shift_x=float(du),
+                shift_y=float(dv),
+                rvec_override=rv_fit,
+                tvec_override=tv_fit,
+                pose_rot_deg=rot_deg,
+                align_rmse_px=flr_rmse,
+            )
+
+    dx, dy, resp = estimate_camera_shift(bg_dark, ref_bg)
+    if (resp >= 0.72 or (resp >= 0.15 and abs(dx) <= 30.0 and abs(dy) <= 30.0)) and abs(dx) <= 75.0 and abs(dy) <= 75.0:
+        if math.hypot(dx, dy) >= 0.75:
+            return calibrate_camera(shift_x=dx, shift_y=dy)
+        return calibrate_camera(shift_x=0.0, shift_y=0.0)
+    return None
 
 
 def save_calibration_overlay(
@@ -528,9 +774,16 @@ def save_calibration_overlay(
             cv2.polylines(im, [uv], False, col, 1, cv2.LINE_AA)
 
     sx, sy = cal.shift_xy
-    short_t = title if len(title) <= 36 else ("..." + title[-33:])
-    hdr = f"{short_t} | shift=({sx:+.1f},{sy:+.1f})px | white=floor_mask" if short_t else f"shift=({sx:+.1f},{sy:+.1f})px"
-    cv2.putText(im, hdr, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 0), 1, cv2.LINE_AA)
+    rot = getattr(cal, "pose_rot_deg", 0.0)
+    armse = getattr(cal, "align_rmse_px", 0.0)
+    pose_str = f"shift=({sx:+.1f},{sy:+.1f})"
+    if abs(rot) >= 0.05 or armse > 0.0:
+        pose_str += f" rot={rot:+.1f}d rmse={armse:.1f}px"
+    else:
+        pose_str += "px"
+    short_t = title if len(title) <= 32 else ("..." + title[-29:])
+    hdr = f"{short_t} | {pose_str} | white=floor_mask" if short_t else pose_str
+    cv2.putText(im, hdr, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 0), 1, cv2.LINE_AA)
     cv2.imwrite(out_path, im)
 
 
@@ -598,12 +851,14 @@ def classify_frame_light(
     fz_box: Tuple[int, int, int, int] = (50, 220, 760, 910),
     top_box: Tuple[int, int, int, int] = (20, 75, 340, 480),
     bot_box: Tuple[int, int, int, int] = (205, 275, 340, 480),
+    light_model: Optional[LightModel] = None,
 ) -> Tuple[bool, float, float, float]:
     """Return (light_on, fz_mean, fz_rb, outside_mean) using fast C++ cv2.mean."""
     y0, y1, x0, x1 = fz_box
     b_m, g_m, r_m, _ = cv2.mean(frame[y0:y1, x0:x1])
     fz_mean = (b_m + g_m + r_m) / 3.0
     fz_rb = r_m - b_m
+    warm = 0.5 * ((r_m - b_m) + (g_m - b_m))
 
     ty0, ty1, tx0, tx1 = top_box
     by0, by1, bx0, bx1 = bot_box
@@ -611,14 +866,27 @@ def classify_frame_light(
     bb, bg_c, br, _ = cv2.mean(frame[by0:by1, bx0:bx1])
     outside_mean = ((tb + tg + tr) + (bb + bg_c + br)) / 6.0
 
-    light_on = ((fz_mean > 135.0) and (fz_rb > 15.0)) or ((fz_mean > 165.0) and (fz_rb > 8.0))
+    if light_model is not None:
+        light_on = (
+            (fz_mean > light_model.fz_thr)
+            and (
+                (warm > light_model.warm_thr)
+                or (fz_mean > light_model.sat_fz_thr and warm > light_model.sat_warm_thr)
+            )
+            and (outside_mean < light_model.out_max)
+        )
+    else:
+        light_on = (
+            ((fz_mean > 135.0) and (warm > 14.0))
+            or ((fz_mean > 165.0) and (warm > 7.5))
+        ) and (outside_mean < 228.0)
     return light_on, fz_mean, fz_rb, outside_mean
 
 
-def build_p90_backgrounds(
-    video_path: str, tag: str, cache_dir: str
-) -> Tuple[np.ndarray, np.ndarray, int, float]:
-    """Sample dark and light frames across video and return (bg_dark_f32, bg_light_f32, n_frames, fps)."""
+def _sample_video_frames_for_bg(
+    video_path: str,
+) -> Tuple[List[Tuple[int, np.ndarray, bool]], int, float, np.ndarray]:
+    """Sample up to 5 early + ~220 uniform frames across video for background & pose calibration."""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Failed to open video: {video_path}")
@@ -637,53 +905,202 @@ def build_p90_backgrounds(
             f"expected {FRAME_W}x{FRAME_H}."
         )
 
-    dark_indices: List[int] = []
-    light_indices: List[int] = []
+    samples: List[Tuple[int, np.ndarray, bool]] = []
+    seen: set[int] = set()
 
-    # Pre-introduction empty frames (for short clips, sample initial 3 seconds too)
-    early_end = min(181, max(30, n_frames // 4))
-    for idx in range(0, early_end, max(5, early_end // 12)):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+    # Up to 5 pre-introduction empty frames (keeps initial refuge clean without dominating p90)
+    early_end = min(181, max(20, n_frames // 5))
+    early_idxs = np.unique(np.linspace(0, max(0, early_end - 1), min(5, max(1, early_end)), dtype=int))
+    for idx in early_idxs:
+        idx_i = int(idx)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx_i)
         ret, fr = cap.read()
         if ret:
-            l_on, _, _, out_m = classify_frame_light(fr)
-            if not l_on and out_m < 224.0:
-                dark_indices.append(idx)
+            samples.append((idx_i, fr, True))
+            seen.add(idx_i)
 
     # Full-video uniform samples (avoiding intro/outro hand interference when video is long)
-    margin = min(600, n_frames // 6)
-    step = max(30, (n_frames - 2 * margin) // 400) if n_frames > 2 * margin else max(5, n_frames // 60)
-    for idx in range(margin, max(margin + 1, n_frames - margin), step):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+    margin = min(600, n_frames // 8)
+    lo = margin
+    hi = max(lo + 1, n_frames - margin)
+    n_uni = min(220, max(10, hi - lo))
+    for idx in np.unique(np.linspace(lo, hi - 1, n_uni, dtype=int)):
+        idx_i = int(idx)
+        if idx_i in seen:
+            continue
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx_i)
         ret, fr = cap.read()
-        if not ret:
-            continue
-        l_on, _, _, out_m = classify_frame_light(fr)
-        if out_m >= 224.0:
-            continue
-        if l_on:
-            light_indices.append(idx)
-        else:
-            dark_indices.append(idx)
+        if ret:
+            samples.append((idx_i, fr, False))
+            seen.add(idx_i)
 
-    def _collect_p90(indices: List[int], max_samples: int) -> np.ndarray:
-        if len(indices) > max_samples:
-            sel = np.linspace(0, len(indices) - 1, max_samples, dtype=int)
-            indices = [indices[i] for i in sel]
-        stack = []
-        for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, fr = cap.read()
-            if ret:
-                stack.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
-        if not stack:
-            return cv2.cvtColor(fr0, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        arr = np.stack(stack, axis=0)
-        return np.percentile(arr, 90, axis=0).astype(np.float32)
-
-    bg_dark = _collect_p90(dark_indices, max_samples=180)
-    bg_light = _collect_p90(light_indices, max_samples=120) if light_indices else bg_dark.copy()
     cap.release()
+    return samples, n_frames, fps, fr0
+
+
+def _bootstrap_backgrounds_and_cal(
+    video_path: str,
+    tag: str,
+    cache_dir: str,
+    ref_bg_path: Optional[str],
+    auto_align: bool,
+) -> Tuple[np.ndarray, np.ndarray, ArenaCalibration, LightModel, int, float]:
+    """Bootstrap initial dark bg, run 3D pose auto-alignment, fit adaptive LightModel, and build p90 bgs."""
+    samples, n_frames, fps, fr0 = _sample_video_frames_for_bg(video_path)
+    fr0_gray = cv2.cvtColor(fr0, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if not samples:
+        cal = calibrate_camera()
+        lm = LightModel(fz_thr=160.0, warm_thr=8.0, out_max=228.0, has_light=False)
+        return fr0_gray, fr0_gray.copy(), cal, lm, n_frames, fps
+
+    # 1. Pre-alignment coarse dark bootstrap (large right-side & table boxes tolerate +-75 px shift)
+    coarse_stats = []
+    for _, fr, _ in samples:
+        b_c, g_c, r_c, _ = cv2.mean(fr[30:270, 700:950])
+        fz_c = (b_c + g_c + r_c) / 3.0
+        warm_c = max(r_c - b_c, g_c - b_c)
+        tb, tg, tr, _ = cv2.mean(fr[15:75, 340:480])
+        bb, bg_c, br, _ = cv2.mean(fr[220:280, 340:480])
+        out_c = (tb + tg + tr + bb + bg_c + br) / 6.0
+        coarse_stats.append((fz_c, warm_c, out_c))
+    sc = np.asarray(coarse_stats, dtype=np.float64)
+    out_med_c = float(np.median(sc[:, 2]))
+    non_wo = sc[:, 2] < min(226.0, out_med_c + 22.0)
+    dark_init_mask = non_wo & (sc[:, 1] < 7.0)
+    if int(dark_init_mask.sum()) < 15:
+        pool_fz = sc[non_wo, 0] if int(non_wo.sum()) >= 10 else sc[:, 0]
+        fz_p40 = float(np.percentile(pool_fz, 40))
+        dark_init_mask = non_wo & (sc[:, 0] <= fz_p40 + 5.0)
+    if int(dark_init_mask.sum()) == 0:
+        dark_init_mask = np.ones(len(samples), dtype=bool)
+    dark_init_grays = [cv2.cvtColor(samples[i][1], cv2.COLOR_BGR2GRAY) for i in np.where(dark_init_mask)[0]]
+    bg_dark0 = np.percentile(np.stack(dark_init_grays, axis=0), 90, axis=0).astype(np.float32)
+
+    # 2. 3D pose + crop auto-alignment
+    cal: Optional[ArenaCalibration] = None
+    if auto_align and ref_bg_path and os.path.exists(ref_bg_path):
+        ref_img = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
+        if ref_img is not None and ref_img.shape == (FRAME_H, FRAME_W):
+            cal = estimate_camera_pose(bg_dark0, ref_img)
+            if cal is not None:
+                sx, sy = cal.shift_xy
+                if math.hypot(sx, sy) >= 0.75 or abs(cal.pose_rot_deg) >= 0.15:
+                    print(
+                        f"[{tag}] Auto-aligned 3D camera pose: shift=({sx:+.2f},{sy:+.2f})px, "
+                        f"rot={cal.pose_rot_deg:+.2f}deg, floor_rmse={cal.align_rmse_px:.2f}px"
+                    )
+                else:
+                    print(f"[{tag}] Camera aligned within {math.hypot(sx, sy):.2f}px (floor_rmse={cal.align_rmse_px:.2f}px)")
+            else:
+                print(
+                    f"[{tag}] WARNING: Auto-alignment skipped on coarse match. "
+                    f"Check {tag}_cal_overlay.png to verify camera position."
+                )
+    if cal is None:
+        cal = calibrate_camera()
+
+    # 3. Post-alignment adaptive LightModel using exact aligned ROIs
+    fy0, fy1, fx0, fx1 = cal.fz_light_roi
+    ty0, ty1, tx0, tx1 = cal.table_top_roi
+    by0, by1, bx0, bx1 = cal.table_bot_roi
+    aligned_stats = []
+    for _, fr, _ in samples:
+        b_m, g_m, r_m, _ = cv2.mean(fr[fy0:fy1, fx0:fx1])
+        fz_m = (b_m + g_m + r_m) / 3.0
+        warm = 0.5 * ((r_m - b_m) + (g_m - b_m))
+        tb, tg, tr, _ = cv2.mean(fr[ty0:ty1, tx0:tx1])
+        bb, bg_c, br, _ = cv2.mean(fr[by0:by1, bx0:bx1])
+        out_m = (tb + tg + tr + bb + bg_c + br) / 6.0
+        aligned_stats.append((fz_m, warm, out_m))
+    sa = np.asarray(aligned_stats, dtype=np.float64)
+    out_med = float(np.median(sa[:, 2]))
+    out_max = min(230.0, out_med + 25.0)
+    ok = sa[:, 2] < out_max
+    if int(ok.sum()) < 5:
+        ok = np.ones(len(samples), dtype=bool)
+
+    dark_cand = ok & (sa[:, 1] < 6.5)
+    dark_fz_med = float(np.median(sa[dark_cand, 0])) if int(dark_cand.sum()) >= 5 else float(np.percentile(sa[ok, 0], 25))
+    dark_warm_med = float(np.median(sa[dark_cand, 1])) if int(dark_cand.sum()) >= 5 else 0.0
+    light_cand = (
+        ok
+        & (sa[:, 0] > dark_fz_med + 40.0)
+        & ((sa[:, 1] > dark_warm_med + 6.5) | ((sa[:, 0] > 242.0) & (sa[:, 1] > 2.0)))
+    )
+    if int(light_cand.sum()) >= 3:
+        light_fz_med = float(np.median(sa[light_cand, 0]))
+        light_warm_med = float(np.median(sa[light_cand, 1]))
+        fz_thr = 0.5 * (dark_fz_med + light_fz_med)
+        warm_thr = max(7.5, min(11.0, dark_warm_med + 0.45 * (light_warm_med - dark_warm_med)))
+        light_model = LightModel(
+            fz_thr=fz_thr,
+            warm_thr=warm_thr,
+            out_max=out_max,
+            sat_fz_thr=242.0,
+            sat_warm_thr=2.0,
+            has_light=True,
+            dark_fz_med=dark_fz_med,
+            light_fz_med=light_fz_med,
+        )
+    else:
+        light_model = LightModel(
+            fz_thr=max(160.0, dark_fz_med + 45.0),
+            warm_thr=max(7.0, dark_warm_med + 7.5),
+            out_max=out_max,
+            sat_fz_thr=242.0,
+            sat_warm_thr=3.0,
+            has_light=False,
+            dark_fz_med=dark_fz_med,
+            light_fz_med=dark_fz_med,
+        )
+
+    # 4. Build final clean p90 dark & light backgrounds
+    dark_idxs = np.where(ok & (~light_cand))[0]
+    light_idxs = np.where(light_cand)[0]
+    if len(dark_idxs) > 180:
+        sel = np.linspace(0, len(dark_idxs) - 1, 180, dtype=int)
+        dark_idxs = dark_idxs[sel]
+    if len(light_idxs) > 120:
+        sel = np.linspace(0, len(light_idxs) - 1, 120, dtype=int)
+        light_idxs = light_idxs[sel]
+
+    dark_stack = [cv2.cvtColor(samples[i][1], cv2.COLOR_BGR2GRAY) for i in dark_idxs]
+    light_stack = [cv2.cvtColor(samples[i][1], cv2.COLOR_BGR2GRAY) for i in light_idxs]
+    bg_dark = np.percentile(np.stack(dark_stack, axis=0), 90, axis=0).astype(np.float32) if dark_stack else bg_dark0
+    bg_light = np.percentile(np.stack(light_stack, axis=0), 90, axis=0).astype(np.float32) if light_stack else bg_dark.copy()
+
+    cv2.imwrite(os.path.join(cache_dir, f"{tag}_bg_dark_p90.png"), np.clip(bg_dark, 0, 255).astype(np.uint8))
+    cv2.imwrite(os.path.join(cache_dir, f"{tag}_bg_light_p90.png"), np.clip(bg_light, 0, 255).astype(np.uint8))
+    return bg_dark, bg_light, cal, light_model, n_frames, fps
+
+
+def build_p90_backgrounds(
+    video_path: str, tag: str, cache_dir: str
+) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    """Sample dark and light frames across video and return (bg_dark_f32, bg_light_f32, n_frames, fps)."""
+    samples, n_frames, fps, fr0 = _sample_video_frames_for_bg(video_path)
+    dark_stack: List[np.ndarray] = []
+    light_stack: List[np.ndarray] = []
+    for _, fr, _ in samples:
+        l_on, _, _, out_m = classify_frame_light(fr)
+        if out_m >= 228.0:
+            continue
+        g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+        if l_on:
+            light_stack.append(g)
+        else:
+            dark_stack.append(g)
+
+    if len(dark_stack) > 180:
+        sel = np.linspace(0, len(dark_stack) - 1, 180, dtype=int)
+        dark_stack = [dark_stack[i] for i in sel]
+    if len(light_stack) > 120:
+        sel = np.linspace(0, len(light_stack) - 1, 120, dtype=int)
+        light_stack = [light_stack[i] for i in sel]
+
+    fr0_gray = cv2.cvtColor(fr0, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bg_dark = np.percentile(np.stack(dark_stack, axis=0), 90, axis=0).astype(np.float32) if dark_stack else fr0_gray
+    bg_light = np.percentile(np.stack(light_stack, axis=0), 90, axis=0).astype(np.float32) if light_stack else bg_dark.copy()
 
     cv2.imwrite(os.path.join(cache_dir, f"{tag}_bg_dark_p90.png"), np.clip(bg_dark, 0, 255).astype(np.uint8))
     cv2.imwrite(os.path.join(cache_dir, f"{tag}_bg_light_p90.png"), np.clip(bg_light, 0, 255).astype(np.uint8))
@@ -775,29 +1192,14 @@ def extract_candidates(
     ref_bg_path: Optional[str] = None,
     auto_align: bool = True,
 ) -> Tuple[str, ArenaCalibration]:
-    """Build backgrounds, auto-align camera if needed, and extract per-frame mouse candidates."""
+    """Build backgrounds, auto-align 3D camera pose if needed, and extract per-frame mouse candidates."""
     t0 = time.time()
-    print(f"[{tag}] Building p90 dark/light backgrounds...")
-    bg_dark, bg_light, n_frames_hdr, fps = build_p90_backgrounds(video_path, tag, cache_dir)
+    print(f"[{tag}] Bootstrapping alignment, light model, and p90 backgrounds...")
+    bg_dark, bg_light, cal, light_model, n_frames_hdr, fps = _bootstrap_backgrounds_and_cal(
+        video_path, tag, cache_dir, ref_bg_path=ref_bg_path, auto_align=auto_align
+    )
+    shift_x, shift_y = cal.shift_xy
 
-    shift_x, shift_y = 0.0, 0.0
-    if auto_align and ref_bg_path and os.path.exists(ref_bg_path):
-        ref_img = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
-        if ref_img is not None and ref_img.shape == (FRAME_H, FRAME_W):
-            dx, dy, resp = estimate_camera_shift(bg_dark, ref_img)
-            if resp >= 0.15 and abs(dx) <= 45.0 and abs(dy) <= 45.0:
-                if math.hypot(dx, dy) >= 0.75:
-                    shift_x, shift_y = dx, dy
-                    print(f"[{tag}] Auto-aligned camera shift: dx={dx:+.2f}px, dy={dy:+.2f}px (resp={resp:.2f})")
-                else:
-                    print(f"[{tag}] Camera aligned within {math.hypot(dx, dy):.2f}px (no shift needed, resp={resp:.2f})")
-            else:
-                print(
-                    f"[{tag}] WARNING: Auto-alignment skipped (dx={dx:+.1f}, dy={dy:+.1f}, resp={resp:.2f}). "
-                    f"Check {tag}_cal_overlay.png to verify camera position."
-                )
-
-    cal = calibrate_camera(shift_x=shift_x, shift_y=shift_y)
     cal_overlay = os.path.join(cache_dir, f"{tag}_cal_overlay.png")
     save_calibration_overlay(bg_dark, cal, cal_overlay, title=tag)
 
@@ -809,6 +1211,8 @@ def extract_candidates(
     roi_ref = roi_zone == 1
     roi_cor = roi_zone == 2
     roi_fz = roi_zone == 3
+    roi_wx = cal.lut_xy[y0:y1, x0:x1, 0]
+    roi_wy = cal.lut_xy[y0:y1, x0:x1, 1]
 
     bg_dark_u8 = np.clip(np.rint(bg_dark), 0, 255).astype(np.uint8)
     bg_light_u8 = np.clip(np.rint(bg_light), 0, 255).astype(np.uint8)
@@ -850,8 +1254,8 @@ def extract_candidates(
     bg_d_ref_p85 = _fast_quantile_u8(bg_dark_u8[y0:y1, x0:x1][roi_ref], 0.85)
     bg_l_ref_p85 = _fast_quantile_u8(bg_light_u8[y0:y1, x0:x1][roi_ref], 0.85)
 
-    bg_d_roi_f32 = bg_dark[y0:y1, x0:x1].astype(np.float32)
-    bg_l_roi_f32 = bg_light[y0:y1, x0:x1].astype(np.float32)
+    bg_d_roi_f32 = bg_dark[y0:y1, x0:x1].astype(np.float32).copy()
+    bg_l_roi_f32 = bg_light[y0:y1, x0:x1].astype(np.float32).copy()
 
     # Precompute int16 threshold maps (invalid floor pixels set to 30000 -> never trigger)
     thresh_dark_i16 = np.full((roi_h, roi_w), 30000, dtype=np.int16)
@@ -882,6 +1286,9 @@ def extract_candidates(
     bg_scaled_i16: Optional[np.ndarray] = None
     prev_l_on: Optional[bool] = None
     last_gain_frame = -100
+    last_switch_frame = -100
+    prev_gray_roi_15: Optional[np.ndarray] = None
+    cur_scale_mode: Tuple[str, float, float] = ("mul", 1.0, 0.0)
 
     print(f"[{tag}] Scanning {n_frames_hdr} frames ({n_frames_hdr/fps/60:.2f} min)...")
     fidx = 0
@@ -903,9 +1310,11 @@ def extract_candidates(
             cand_near_occ = np.pad(cand_near_occ, ((0, extra), (0, 0)))
 
         l_on, _, _, out_m = classify_frame_light(
-            frame, cal.fz_light_roi, cal.table_top_roi, cal.table_bot_roi
+            frame, cal.fz_light_roi, cal.table_top_roi, cal.table_bot_roi, light_model=light_model
         )
         light_raw[fidx] = l_on
+        if prev_l_on is not None and prev_l_on != l_on:
+            last_switch_frame = fidx
 
         gray_u8 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         bg_u8 = bg_light_u8 if l_on else bg_dark_u8
@@ -929,6 +1338,7 @@ def extract_candidates(
                     a = float(np.clip((out_m - cur_black) / max(20.0, bg_white - bg_black), 0.70, 1.65))
                     b = out_m - a * bg_white
                     bg_scaled_i16 = np.clip(np.rint(bg_roi * a + b), 0, 255).astype(np.int16)
+                    cur_scale_mode = ("aff", a, b)
                 else:
                     cur_cor_ref = 0.5 * (
                         _fast_quantile_u8(gray_u8[ty0:ty1, tx0:tx1], 0.5)
@@ -952,6 +1362,7 @@ def extract_candidates(
                     gain_map[roi_cor] = g_cor
                     gain_map[roi_fz] = g_fz
                     bg_scaled_i16 = np.rint(bg_roi * gain_map).astype(np.int16)
+                    cur_scale_mode = ("mul", 1.0, 0.0)
                 prev_l_on = l_on
                 last_gain_frame = fidx
 
@@ -962,19 +1373,19 @@ def extract_candidates(
             fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, k3)
 
             n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+            blobs = []
             if n_lbl > 1:
-                blobs = []
                 for lbl in range(1, n_lbl):
                     area = int(stats[lbl, cv2.CC_STAT_AREA])
                     if area < 22 or area > 4500:
                         continue
-                    bx0 = int(stats[lbl, cv2.CC_STAT_LEFT])
-                    by0 = int(stats[lbl, cv2.CC_STAT_TOP])
+                    bx0_b = int(stats[lbl, cv2.CC_STAT_LEFT])
+                    by0_b = int(stats[lbl, cv2.CC_STAT_TOP])
                     bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
                     bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
 
-                    sub_mask = labels[by0 : by0 + bh, bx0 : bx0 + bw] == lbl
-                    sub_diff = np.maximum(0.0, diff_i16[by0 : by0 + bh, bx0 : bx0 + bw].astype(np.float32))
+                    sub_mask = labels[by0_b : by0_b + bh, bx0_b : bx0_b + bw] == lbl
+                    sub_diff = np.maximum(0.0, diff_i16[by0_b : by0_b + bh, bx0_b : bx0_b + bw].astype(np.float32))
                     w = np.where(sub_mask, sub_diff, 0.0)
                     mass = float(w.sum())
                     if mass < 500.0:
@@ -991,7 +1402,7 @@ def extract_candidates(
                         wc = w
                         wc_sum = mass
 
-                    yy, xx = np.mgrid[by0 : by0 + bh, bx0 : bx0 + bw]
+                    yy, xx = np.mgrid[by0_b : by0_b + bh, bx0_b : bx0_b + bw]
                     uc = float((xx * wc).sum() / wc_sum) + x0
                     vc = float((yy * wc).sum() / wc_sum) + y0
                     ui = int(np.clip(round(uc), 0, FRAME_W - 1))
@@ -1003,16 +1414,17 @@ def extract_candidates(
                     if z_id == 0:
                         z_id = 1 if xw_c < COR_X0 else (2 if xw_c <= COR_X1 else 3)
 
-                    sub_edge = cal.near_occ_map[y0 + by0 : y0 + by0 + bh, x0 + bx0 : x0 + bx0 + bw][sub_mask]
+                    sub_edge = cal.near_occ_map[y0 + by0_b : y0 + by0_b + bh, x0 + bx0_b : x0 + bx0_b + bw][sub_mask]
                     edge_flags = int(np.bitwise_or.reduce(sub_edge)) if sub_edge.size else 0
 
-                    blobs.append((mass, xw_c, yw_c, float(area), max_d, z_id, edge_flags))
+                    blobs.append((mass, xw_c, yw_c, float(area), max_d, z_id, edge_flags, bx0_b, by0_b, bw, bh, sub_mask))
 
                 if blobs:
                     blobs.sort(key=lambda b: b[0], reverse=True)
                     keep = blobs[:K_MAX]
                     cand_count[fidx] = len(keep)
-                    for k, (mass, xw_c, yw_c, area, max_d, z_id, eflag) in enumerate(keep):
+                    for k, b_item in enumerate(keep):
+                        mass, xw_c, yw_c, area, max_d, z_id, eflag = b_item[:7]
                         cand_xy[fidx, k, 0] = xw_c
                         cand_xy[fidx, k, 1] = yw_c
                         cand_area[fidx, k] = area
@@ -1020,6 +1432,42 @@ def extract_candidates(
                         cand_maxdiff[fidx, k] = max_d
                         cand_zone[fidx, k] = z_id
                         cand_near_occ[fidx, k] = eflag
+
+            # Far-field mouse-excluded EMA background adaptation for permanently moved flaps/wires
+            if fidx % 15 == 0:
+                if (
+                    (prev_gray_roi_15 is not None)
+                    and (fidx >= 300)
+                    and (fidx - last_switch_frame > 30)
+                    and blobs
+                ):
+                    frame_delta = cv2.absdiff(gray_roi_u8, prev_gray_roi_15)
+                    moving = []
+                    for b_item in blobs:
+                        mass, xw_c, yw_c, area, max_d, _, _, bx0_b, by0_b, bw, bh, sub_mask = b_item
+                        if 150.0 <= area <= 3500.0 and mass >= 15000.0 and max_d >= 55.0:
+                            mot = float(frame_delta[by0_b : by0_b + bh, bx0_b : bx0_b + bw][sub_mask].mean())
+                            if mot >= 14.0:
+                                moving.append((mass, xw_c, yw_c))
+                    if len(moving) == 1:
+                        _, mx, my = moving[0]
+                        far_static = (
+                            roi_valid
+                            & (((roi_wx - mx) ** 2 + (roi_wy - my) ** 2) > 144.0)
+                            & (frame_delta < 8)
+                        )
+                        if cur_scale_mode[0] == "mul":
+                            norm_gray = gray_roi_u8.astype(np.float32) / np.maximum(0.5, gain_map)
+                        else:
+                            _, a_s, b_s = cur_scale_mode
+                            norm_gray = (gray_roi_u8.astype(np.float32) - b_s) / max(0.5, a_s)
+                        norm_gray = np.clip(norm_gray, 0.0, 255.0)
+                        tgt_bg = bg_l_roi_f32 if l_on else bg_d_roi_f32
+                        alpha_bg = 0.15
+                        tgt_bg[far_static] = (1.0 - alpha_bg) * tgt_bg[far_static] + alpha_bg * norm_gray[far_static]
+                prev_gray_roi_15 = gray_roi_u8.copy()
+        else:
+            prev_gray_roi_15 = None
 
         fidx += 1
         if fidx % 50000 == 0:
@@ -1038,7 +1486,13 @@ def extract_candidates(
     cand_zone = cand_zone[:actual_n]
     cand_near_occ = cand_near_occ[:actual_n]
 
-    light_clean = medfilt(light_raw.astype(np.uint8), kernel_size=5).astype(bool) if actual_n >= 5 else light_raw
+    if actual_n >= 90:
+        k_med = min(31, actual_n if actual_n % 2 == 1 else actual_n - 1)
+    elif actual_n >= 5:
+        k_med = 5
+    else:
+        k_med = 1
+    light_clean = medfilt(light_raw.astype(np.uint8), kernel_size=k_med).astype(bool) if k_med >= 3 else light_raw
     trans = np.where(np.diff(light_clean.astype(np.int8)) != 0)[0]
     settling = np.zeros(actual_n, dtype=bool)
     for tc in trans:
@@ -1056,6 +1510,11 @@ def extract_candidates(
         fps=np.float64(fps),
         t_intro=np.int64(t_intro),
         shift_xy=np.array([shift_x, shift_y], dtype=np.float64),
+        cal_K=cal.K.astype(np.float64),
+        cal_rvec=cal.rvec.astype(np.float64),
+        cal_tvec=cal.tvec.astype(np.float64),
+        pose_rot_deg=np.float64(cal.pose_rot_deg),
+        align_rmse_px=np.float64(cal.align_rmse_px),
         light_on=light_clean,
         interference=interf_raw | settling,
         cand_count=cand_count,
@@ -1125,14 +1584,25 @@ def _detect_intro_frame(
         interf_lookahead = min(n - t, max(win, 60))
         if int(interf[t : t + interf_lookahead].sum()) > 2:
             continue
-        p0 = (float(cand_xy[t, best_k, 0]), float(cand_xy[t, best_k, 1]))
+        p_cur = (float(cand_xy[t, best_k, 0]), float(cand_xy[t, best_k, 1]))
+        t_cur = t
         hits = 0
         for dt in range(1, win + 1):
+            best_d = 1e9
+            best_pk = None
+            max_step = 3.5 * (t + dt - t_cur) + 2.0
             for kk in range(int(cand_count[t + dt])):
+                if cand_mass[t + dt, kk] < 12000.0:
+                    continue
                 pk = (float(cand_xy[t + dt, kk, 0]), float(cand_xy[t + dt, kk, 1]))
-                if hbox_geodesic_dist(p0, pk) <= 12.0 and cand_mass[t + dt, kk] >= 12000.0:
-                    hits += 1
-                    break
+                d = hbox_geodesic_dist(p_cur, pk)
+                if d <= max_step and d < best_d:
+                    best_d = d
+                    best_pk = pk
+            if best_pk is not None:
+                hits += 1
+                p_cur = best_pk
+                t_cur = t + dt
         if hits >= int(0.65 * win):
             return t
 
@@ -1224,7 +1694,7 @@ def solve_trajectory(
     kc0 = int(cand_count[t_intro])
     for k in range(kc0):
         x, _ = cand_xy[t_intro, k]
-        r_bonus = 20.0 if x < 22.0 else -50.0
+        r_bonus = 20.0 if x < 22.0 else 0.0
         prev_scores[k] = math.log1p(cand_mass[t_intro, k]) + r_bonus
     prev_scores[ST_OCC_REF_RIGHT] = -5.0
 
@@ -1286,6 +1756,12 @@ def solve_trajectory(
                     if prev_scores[occ] <= NEG_INF * 0.5:
                         continue
                     if _can_enter_exit_occ(occ, xk, yk, ek):
+                        lx_o, ly_o = last_vis_pos[occ]
+                        if not np.isnan(lx_o):
+                            dt_occ = max(1, t - int(last_vis_t[occ]))
+                            d_occ_gap = hbox_geodesic_dist((lx_o, ly_o), (xk, yk))
+                            if d_occ_gap > max(6.0, 2.5 * dt_occ + 2.5):
+                                continue
                         ax, ay = OCC_ANCHORS[occ]
                         d_occ = hbox_geodesic_dist((ax, ay), (xk, yk))
                         sc = prev_scores[occ] - 0.10 * d_occ
@@ -1300,7 +1776,7 @@ def solve_trajectory(
                     if not np.isnan(lx):
                         dt = max(1, t - int(last_vis_t[o_st]))
                         d_gap = hbox_geodesic_dist((lx, ly), (xk, yk))
-                        max_gap = (1.8 * dt + 2.0) if o_st == ST_OCC_INTERF else min(10.0, 1.4 * dt + 1.5)
+                        max_gap = (1.8 * dt + 2.0) if o_st == ST_OCC_INTERF else min(75.0, 2.0 * dt + 1.5)
                         if d_gap <= max_gap:
                             sc = prev_scores[o_st] - 0.15 * (d_gap * d_gap) / dt
                             if sc > best_s:
@@ -1340,8 +1816,8 @@ def solve_trajectory(
             if best_p >= 0:
                 cur_scores[occ] = best_s
                 cur_bp[occ] = best_p
-                cur_vis_pos[occ] = OCC_ANCHORS[occ]
-                cur_vis_t[occ] = t
+                cur_vis_pos[occ] = last_vis_pos[best_p]
+                cur_vis_t[occ] = last_vis_t[best_p]
 
         # 3. Experimenter / settling interference
         if is_inf:
@@ -1372,7 +1848,7 @@ def solve_trajectory(
                 best_p = s_prev
         if prev_scores[ST_OCC_BRIEF] > NEG_INF * 0.5:
             dt_b = t - int(last_vis_t[ST_OCC_BRIEF])
-            pen = 4.0 if dt_b <= 15 else 30.0
+            pen = 4.0 if dt_b <= 15 else 10.0
             sc = prev_scores[ST_OCC_BRIEF] - pen
             if sc > best_s:
                 best_s = sc
@@ -1547,7 +2023,15 @@ def _reconstruct_occlusions(
                 ym = 0.5 * (p_in[1] + p_out[1])
                 pts.extend([(x_occ, p_in[1]), (x_occ, ym), (x_occ, p_out[1])])
             pts.append(p_out)
-            _fill_bout_with_dwell(x_cm, y_cm, t_start, t_end, pts, fps, anchor=(x_occ, 0.5 * (p_in[1] + p_out[1])))
+            detour_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:]))
+            if L <= 5 or detour_len > 1.8 * (L + 1):
+                g_pts = hbox_geodesic_waypoints(p_in, p_out)
+                for k_idx in range(L):
+                    frac = _smoothstep((k_idx + 1) / (L + 1))
+                    px, py = _ease_polyline_pos(g_pts, frac)
+                    x_cm[t_start + k_idx], y_cm[t_start + k_idx] = clamp_to_hbox(px, py)
+            else:
+                _fill_bout_with_dwell(x_cm, y_cm, t_start, t_end, pts, fps, anchor=(x_occ, 0.5 * (p_in[1] + p_out[1])))
 
         elif dom_st in (ST_OCC_FZ_TOP, ST_OCC_FZ_BOT):
             x_occ = 60.5
@@ -1556,7 +2040,15 @@ def _reconstruct_occlusions(
             y1c = min(max(p_in[1], y_lo), y_hi)
             y2c = min(max(p_out[1], y_lo), y_hi)
             pts = [p_in, (x_occ, y1c), (x_occ, y_anchor), (x_occ, y2c), p_out]
-            _fill_bout_with_dwell(x_cm, y_cm, t_start, t_end, pts, fps, anchor=(x_occ, y_anchor))
+            detour_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts[:-1], pts[1:]))
+            if L <= 5 or detour_len > 1.8 * (L + 1):
+                g_pts = hbox_geodesic_waypoints(p_in, p_out)
+                for k_idx in range(L):
+                    frac = _smoothstep((k_idx + 1) / (L + 1))
+                    px, py = _ease_polyline_pos(g_pts, frac)
+                    x_cm[t_start + k_idx], y_cm[t_start + k_idx] = clamp_to_hbox(px, py)
+            else:
+                _fill_bout_with_dwell(x_cm, y_cm, t_start, t_end, pts, fps, anchor=(x_occ, y_anchor))
 
         else:
             pts = hbox_geodesic_waypoints(p_in, p_out)
@@ -2070,23 +2562,33 @@ def export_stage_bundle(
     if bg_light is None:
         bg_light = bg_dark.copy()
 
-    if cal is None:
-        shift_x, shift_y = 0.0, 0.0
-        if auto_align and ref_bg_path and os.path.exists(ref_bg_path):
-            ref_img = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
-            if ref_img is not None and ref_img.shape == (FRAME_H, FRAME_W):
-                dx, dy, resp = estimate_camera_shift(bg_dark.astype(np.float32), ref_img)
-                if resp >= 0.15 and abs(dx) <= 45.0 and abs(dy) <= 45.0 and math.hypot(dx, dy) >= 0.75:
-                    shift_x, shift_y = dx, dy
-        cal = calibrate_camera(shift_x=shift_x, shift_y=shift_y)
-
-    if not os.path.exists(cal_overlay):
-        save_calibration_overlay(bg_dark.astype(np.float32), cal, cal_overlay, title=tag)
-
     det_data = np.load(det_npz) if os.path.exists(det_npz) else None
     det_cand_count = det_data["cand_count"].astype(np.int32) if det_data is not None else None
     det_cand_xy = det_data["cand_xy"].astype(np.float64) if det_data is not None else None
     det_cand_area = det_data["cand_area"].astype(np.float64) if det_data is not None else None
+
+    if cal is None:
+        if det_data is not None and "cal_rvec" in det_data.files and "cal_tvec" in det_data.files:
+            sx_d, sy_d = det_data["shift_xy"].tolist() if "shift_xy" in det_data.files else (0.0, 0.0)
+            rot_d = float(det_data["pose_rot_deg"]) if "pose_rot_deg" in det_data.files else 0.0
+            rmse_d = float(det_data["align_rmse_px"]) if "align_rmse_px" in det_data.files else 0.0
+            cal = calibrate_camera(
+                shift_x=float(sx_d),
+                shift_y=float(sy_d),
+                rvec_override=det_data["cal_rvec"],
+                tvec_override=det_data["cal_tvec"],
+                pose_rot_deg=rot_d,
+                align_rmse_px=rmse_d,
+            )
+        elif auto_align and ref_bg_path and os.path.exists(ref_bg_path):
+            ref_img = cv2.imread(ref_bg_path, cv2.IMREAD_GRAYSCALE)
+            if ref_img is not None and ref_img.shape == (FRAME_H, FRAME_W):
+                cal = estimate_camera_pose(bg_dark.astype(np.float32), ref_img)
+        if cal is None:
+            cal = calibrate_camera()
+
+    if not os.path.exists(cal_overlay):
+        save_calibration_overlay(bg_dark.astype(np.float32), cal, cal_overlay, title=tag)
 
     auto_cands: List[int] = []
     valid = state_arr != "not_present"

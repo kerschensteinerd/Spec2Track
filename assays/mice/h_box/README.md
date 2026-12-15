@@ -17,7 +17,8 @@ Standalone CPU tracker (`track_hbox.py`) for mice navigating a three-compartment
 ## Arena & Technical Mechanisms
 
 - **Physical geometry:** Refuge (`20 × 20 cm`, `X ∈ [0, 20]`, `Y ∈ [0, 20]`), transition corridor (`35 × 5 cm`, `X ∈ [20, 55]`, `Y ∈ [7.5, 12.5]`), feeding zone (`15 × 15 cm`, `X ∈ [55, 70]`, `Y ∈ [2.5, 17.5]`, `FED3` integrated at `X = 70 cm`), uniform `35 cm` wall height, origin `(0, 0) cm` at the lower-left corner of the refuge floor.
-- **3D wide-angle calibration & shift alignment:** 21 structural correspondences fit camera intrinsics, pose, and radial distortion, mapping body detections onto `Z = 1.5 cm`. `hbox_reference_bg.png` enables automatic translation alignment across camera shifts (up to `±30 px` via edge phase correlation with `±45 px` template-matching fallback).
+- **3D wide-angle calibration & pose alignment:** 21 structural correspondences fit camera intrinsics, pose, and radial distortion, mapping body detections onto `Z = 1.5 cm`. `hbox_reference_bg.png` enables automatic 3D pose + crop-shift alignment across camera movements (up to `±75 px` shift and several degrees of camera roll/tilt via 11 structural landmarks, with wide-margin template fallback).
+- **Adaptive lighting & dynamic background:** Per-session adaptive warm-hue (`R-B` / `G-B`) and brightness classification handles varying IR/visible-light intensity and dark-only sessions, while mouse-excluded far-field background updates absorb permanently moved doorway flaps or cables without erasing stationary animals.
 - **Wall-occlusion bridging:** When the mouse hugs the `35 cm` walls or passes behind overhangs, a Viterbi dynamic-programming solver bridges unobservable intervals continuously without wall teleportation and labels inferred frames as `occluded`.
 - **Presence & lighting detection:** Automatically detects animal introduction (`not_present` prior to entry with `NaN` coordinates) and `visible_light` (`ON`/`OFF`) blocks.
 
